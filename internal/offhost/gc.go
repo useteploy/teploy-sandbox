@@ -91,9 +91,9 @@ type observation struct {
 
 // summary is what Collect keeps of a manifest: not its chunk list.
 type summary struct {
-	parent, purpose, attempt string
-	chunks                   int
-	stored                   int64
+	parent, purpose, attempt, diskSnapshot string
+	chunks                                 int
+	stored                                 int64
 }
 
 // markChains marks as needed everything a needed snapshot builds on.
@@ -230,6 +230,11 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 		return stats, err
 	}
 	needed := map[string]bool{}
+	// liveMemory maps each memory snapshot ID named by a live newest record to
+	// the disk snapshot ID on that same record. A PurposeMemory snapshot is
+	// kept ONLY while a live newest record names it AND its paired disk
+	// snapshot is kept (§4.4).
+	liveMemory := map[string]string{}
 	seenRuns := make(map[string]uint64, len(runs))
 	var doomedRecords []s3.Object
 	for id, entry := range runs {
@@ -244,6 +249,9 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 		destroyed := record.State == RecordDestroyed
 		if !destroyed && record.Snapshot != "" {
 			needed[record.Snapshot] = true
+			if record.MemorySnapshot != "" {
+				liveMemory[record.MemorySnapshot] = record.Snapshot
+			}
 		}
 		newestMaster := recordMaster(record, key)
 		var generations []uint64
@@ -370,7 +378,7 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 			return stats, fmt.Errorf("collect: %w", err)
 		}
 		manifests[id] = &summary{parent: manifest.Parent, purpose: manifest.Purpose, attempt: manifest.Attempt,
-			chunks: len(manifest.Chunks), stored: manifest.StoredBytes}
+			diskSnapshot: manifest.DiskSnapshot, chunks: len(manifest.Chunks), stored: manifest.StoredBytes}
 		if manifest.Purpose == PurposeSnapshot {
 			needed[id] = true
 		}
@@ -453,7 +461,7 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 		earlyAged := !now.Before(seen.first.Add(grace*3/4)) && !modified.IsZero()
 		condemnations[id] = &condemnation{raw: raw, manifest: manifest, stale: aged, earlyAged: earlyAged, modified: modified,
 			summary: &summary{parent: manifest.Parent, purpose: manifest.Purpose, attempt: manifest.Attempt,
-				chunks: len(manifest.Chunks), stored: manifest.StoredBytes}}
+				diskSnapshot: manifest.DiskSnapshot, chunks: len(manifest.Chunks), stored: manifest.StoredBytes}}
 		stats.Condemned++
 	}
 
@@ -531,11 +539,39 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 			}
 		}
 	}
+	// Mark PurposeMemory manifests broken if their paired disk snapshot is missing or broken.
+	for id, m := range manifests {
+		if m.purpose != PurposeMemory || broken[id] != "" {
+			continue
+		}
+		disk := m.diskSnapshot
+		if disk == "" || vanished[disk] {
+			continue
+		}
+		if manifests[disk] == nil && condemnations[disk] != nil {
+			continue
+		}
+		if manifests[disk] == nil {
+			broken[id] = fmt.Sprintf("it pairs with disk snapshot %s, which has no manifest", disk)
+		} else if own := broken[disk]; own != "" {
+			broken[id] = fmt.Sprintf("it pairs with disk snapshot %s, which is not whole", disk)
+		}
+	}
 	for id := range broken {
 		stats.Broken = append(stats.Broken, id)
 	}
 	if err := markChains(needed, chains); err != nil {
 		return stats, fmt.Errorf("collect: %w", err)
+	}
+	// Keep a PurposeMemory snapshot ONLY while the run's newest record names it
+	// AND its paired disk snapshot is kept (§4.4).
+	for id, m := range manifests {
+		if m.purpose != PurposeMemory {
+			continue
+		}
+		if recDisk, ok := liveMemory[id]; ok && m.diskSnapshot != "" && recDisk == m.diskSnapshot && needed[m.diskSnapshot] {
+			needed[id] = true
+		}
 	}
 	for id := range manifests {
 		if needed[id] {
@@ -573,6 +609,20 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 	for id := range due {
 		if needed[id] {
 			delete(due, id)
+		}
+	}
+	// Condemning a disk snapshot condemns its paired PurposeMemory image in the
+	// same round (§4.4), as long as the memory image is not protected by a pin
+	// or already condemned, and not referenced by a live record.
+	for id, m := range manifests {
+		if m.purpose != PurposeMemory || m.diskSnapshot == "" {
+			continue
+		}
+		if due[m.diskSnapshot] && !protected[id] && snapshots[id].condemned == nil {
+			if _, live := liveMemory[id]; !live {
+				delete(needed, id)
+				due[id] = true
+			}
 		}
 	}
 	for id := range s.unreferenced {
@@ -1013,7 +1063,14 @@ func (s *Store) condemn(ctx context.Context, due map[string]bool, manifests, cha
 			keep[id] = true
 		}
 	}
-	// Everything a snapshot that stays builds on stays.
+	// Everything a snapshot that stays builds on (or a memory image pairs with) stays.
+	for id := range maps.Clone(keep) {
+		if c := chains[id]; c != nil && c.diskSnapshot != "" {
+			if _, ok := condemned[c.diskSnapshot]; ok {
+				keep[c.diskSnapshot] = true
+			}
+		}
+	}
 	for id := range maps.Clone(keep) {
 		hops := 0
 		for parent := chains[id].parent; parent != "" && chains[parent] != nil && hops <= maxChainWalk; parent = chains[parent].parent {
@@ -1187,6 +1244,9 @@ func (s *Store) spare(ctx context.Context, runs map[string]uint64, manifests map
 		}
 		if record.State != RecordDestroyed && record.Snapshot != "" {
 			fresh[record.Snapshot] = true
+			if record.MemorySnapshot != "" {
+				fresh[record.MemorySnapshot] = true
+			}
 		}
 	}
 	var added []string
@@ -1223,8 +1283,13 @@ func (s *Store) spare(ctx context.Context, runs map[string]uint64, manifests map
 			return 0, false, fmt.Errorf("collect: %w", err)
 		}
 		now[id] = &summary{parent: manifest.Parent, purpose: manifest.Purpose, attempt: manifest.Attempt,
-			chunks: len(manifest.Chunks), stored: manifest.StoredBytes}
+			diskSnapshot: manifest.DiskSnapshot, chunks: len(manifest.Chunks), stored: manifest.StoredBytes}
 		fresh[id] = true
+	}
+	for id := range maps.Clone(fresh) {
+		if m := now[id]; m != nil && m.diskSnapshot != "" {
+			fresh[m.diskSnapshot] = true
+		}
 	}
 	if err := markChains(fresh, now); err != nil {
 		return 0, false, fmt.Errorf("collect: %w", err)

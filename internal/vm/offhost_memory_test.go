@@ -36,13 +36,17 @@ func keepMemory(t *testing.T, h *remoteHost) {
 }
 
 // A run stopped with memory on host-a, then resumed, changed and
-// stopped on host-b, comes back on host-a from host-b's stop, from its
-// disk, never from host-a's older memory; and host-a's image is gone.
+// stopped on host-b (of a different host class), comes back on host-a
+// from host-b's stop, from its disk, never from host-a's older memory;
+// and host-a's image is gone.
 func TestAMemoryImageIsNotResumedAfterTheRunMovedHosts(t *testing.T) {
 	bucket := offhosttest.NewMemory()
 	a, b := newHost(t, bucket, "host-a", nil), newHost(t, bucket, "host-b", nil)
 	keepMemory(t, a)
 	keepMemory(t, b)
+	// Give host-b a different host class so R1 cross-host memory restore
+	// falls back to disk, isolating the stale-local-image eviction invariant.
+	b.driver.images.class.id = "different-host-class-b"
 	created := a.startRun(t, []byte("old"))
 	a.stop(t, created.ID)
 	if v := memoryView(t, a.manager, created.ID); v.State != run.MemorySaved {

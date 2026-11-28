@@ -550,6 +550,34 @@ checkpoint is reported on the run in `remote.lastCheckpoint`
 (`{at, snapshot, pauseMs, storedBytes?, incremental?}`). Applications
 with their own WAL recover as they would after a power cut.
 
+### Off-host memory images & explicit memory checkpoints (R1)
+
+When both `--vm-memory-snapshots` and off-host storage (`--remote-bucket`) are
+configured, a stopped run's sealed memory image is uploaded beside its disk
+snapshot as a sparse extent stream (`SEEK_DATA`/`SEEK_HOLE`, skipping zero
+pages) with snapshot purpose `memory` under the run's current hold key (never
+under the fleet metadata key, never under a `base-` ID). The manifest's public
+section names its paired disk snapshot ID; garbage collection keeps a `memory`
+snapshot only while its paired disk snapshot is kept and the run's newest
+record names it, and condemns it in the same round when the disk snapshot is
+condemned.
+
+- **`GET /v1/capacity`** reports `hostClass` (a SHA-256 of CPU, host kernel,
+  hypervisor binary/version, and guest kernel) when `--vm-memory-snapshots` is
+  enabled (omitted when off).
+- **Cross-host restore:** resuming a stopped run on another host of the same
+  `hostClass` fetches and imports the off-host memory image into a fresh
+  locally-encrypted ZFS dataset and restores copy-on-write (`resumedFrom:
+  "memory"`). On a different `hostClass`, no memory chunks are fetched and the
+  run cold-boots from disk (`resumedFrom: "disk"`). Any fetch, integrity, or
+  restore error falls back cleanly to cold disk boot.
+- **Explicit memory checkpoints:** `POST /v1/runs/{id}/checkpoint` with
+  `{"memory": true}` captures a paired disk+memory checkpoint of a running VM
+  (never periodic), rate-limited per run by `--vm-memory-checkpoint-min`
+  (`SBX_VM_MEMORY_CHECKPOINT_MIN`, default `10m`; excess calls answer 429).
+  With `--vm-memory-snapshots` off or under the Docker driver, `{memory: true}`
+  answers 400.
+
 ### Host sizing
 
 Three limits on the host are shared by every VM and are the operator's

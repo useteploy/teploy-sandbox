@@ -228,6 +228,10 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	live.remoteWasDurable = false
 	// What the stop saved of the VM's memory, if anything (memory.go).
 	live.memory, live.memoryNote = image, memoryNote
+	live.remoteMemory = nil
+	prevCpMem := live.checkpointMemory
+	live.checkpointMemory = nil
+	live.lastMemoryCheckpointAt = time.Time{}
 	live.paused = stillPaused
 	live.resumedFrom = ""
 	live.lastCheckpoint = nil
@@ -248,6 +252,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 
 	// Whatever the old container was created from is free to go.
 	m.releaseImages(released)
+	m.releaseMemory(prevCpMem)
 	m.persist()
 	if image != nil {
 		m.log.Info("run stopped", "id", id, "snapshot", ref, "retainUntil", retainUntil, "memory", image.ID)
@@ -416,6 +421,11 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 	durable := false
 	oldKID := current.remoteKID
 	newKID := ""
+	memTenant := expectTenant
+	if memTenant == "" {
+		memTenant = current.tenant
+	}
+	memKID := current.remoteKID
 	if m.OffHost != nil {
 		durable = current.Remote != nil && current.Remote.State == RemoteDurable
 		ensureOpts := EnsureOptions{
@@ -448,6 +458,9 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 			} else {
 				ensureOpts.ExpectKID = req.Expect.KID
 			}
+		}
+		if ensureOpts.ExpectKID != "" {
+			memKID = ensureOpts.ExpectKID
 		}
 		if custody != nil && m.OffHost.Pushed() {
 			// In pushed mode, restore and verify the snapshot chain BEFORE
@@ -621,6 +634,17 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 		}
 	}
 	if !resumedPaused {
+		bootMem := current.memory
+		var fetchedMem *MemoryImage
+		var fetchNote string
+		if bootMem == nil && current.remoteMemory != nil && m.OffHost != nil && m.MemoryImages != nil {
+			// Cross-host memory restore (R1): fetch only when hostClass matches;
+			// any mismatch or fetch/import error falls back cleanly to disk.
+			fetchedMem, fetchNote = m.fetchRemoteMemory(ctx, id, current, memTenant, memKID)
+			if fetchedMem != nil {
+				bootMem = fetchedMem
+			}
+		}
 		// The snapshot is under SnapshotRepo, so a warm run takes the
 		// restore path in boot: empty volume, seeded from the image.
 		res, leftover, err = m.boot(ctx, bootRequest{
@@ -632,8 +656,16 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 			limits:  current.limits,
 			user:    current.User,
 			warm:    current.warmReq,
-			memory:  current.memory,
+			memory:  bootMem,
 		})
+		if fetchedMem != nil {
+			// A VM restored from fetchedMem holds a mapper reference until it
+			// exits; one that fell back to disk (or failed) destroys it now.
+			m.releaseMemory(fetchedMem)
+		}
+		if fetchedMem == nil && fetchNote != "" && res.memoryNote == "" {
+			res.memoryNote = fetchNote
+		}
 		// The image was the record's while the run was stopped; a resume
 		// that tried it, whichever way it went, leaves it released (a VM
 		// restored from it keeps it until it is gone). A resume refused
@@ -677,6 +709,8 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 	// daemon that keeps images says it of every resume, and one that had
 	// no image for this run booted it from its disk like any other.
 	live.memory, live.memoryNote = nil, nil
+	live.remoteMemory = nil
+	live.lastMemoryCheckpointAt = time.Time{}
 	live.paused = false
 	live.pausedEvicted = false
 	if resumedPaused {

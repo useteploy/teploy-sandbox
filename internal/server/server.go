@@ -51,6 +51,8 @@ func problem(status int, detail string) Problem {
 		suffix, title = "conflict", "Conflict"
 	case http.StatusPreconditionRequired:
 		suffix, title = "need-keys", "Precondition Required"
+	case http.StatusTooManyRequests:
+		suffix, title = "too-many-requests", "Too Many Requests"
 	case http.StatusServiceUnavailable:
 		suffix, title = "at-capacity", "Service Unavailable"
 	}
@@ -158,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /v1/runs/{id}/execs/{execId}", s.auth(s.handleExecCancel))
 	mux.Handle("GET /v1/runs/{id}/execs/{execId}/output", s.auth(s.handleExecOutput))
 	mux.Handle("POST /v1/runs/{id}/snapshot", s.auth(s.handleSnapshot))
+	mux.Handle("POST /v1/runs/{id}/checkpoint", s.auth(s.handleCheckpoint))
 	mux.Handle("POST /v1/runs/{id}/stop", s.auth(s.handleStop))
 	mux.Handle("POST /v1/runs/{id}/resume", s.auth(s.handleResume))
 	mux.Handle("POST /v1/runs/{id}/fork", s.auth(s.handleFork))
@@ -228,6 +231,8 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		errors.Is(err, run.ErrRunning),
 		errors.Is(err, run.ErrRemoteConflict):
 		s.writeProblem(w, problem(http.StatusConflict, err.Error()))
+	case errors.Is(err, run.ErrTooManyRequests):
+		s.writeProblem(w, problem(http.StatusTooManyRequests, err.Error()))
 	case errors.Is(err, run.ErrAtCapacity), errors.Is(err, run.ErrRemoteUnavailable):
 		s.writeProblem(w, problem(http.StatusServiceUnavailable, err.Error()))
 	default:
@@ -431,6 +436,11 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		// above already counts its machines.
 		body["warmPool"] = map[string]any{"sizes": load.WarmPool}
 	}
+	if hostClass := s.Manager.HostClass(); hostClass != "" {
+		// Only when --vm-memory-snapshots is active: Cloud places cross-host
+		// memory restores only on hosts with the same hostClass (R1).
+		body["hostClass"] = hostClass
+	}
 	diskCtx, cancel := context.WithTimeout(r.Context(), capacityDiskTimeout)
 	defer cancel()
 	if disk := s.Manager.Disk(diskCtx); disk != nil {
@@ -465,6 +475,20 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		body["remote"] = remote
 	}
 	s.writeJSON(w, http.StatusCreated, body)
+}
+
+func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var req run.CheckpointRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		s.writeProblem(w, problem(http.StatusBadRequest, "Body must be JSON."))
+		return
+	}
+	info, err := s.Manager.CheckpointExplicit(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, map[string]any{"checkpoint": info})
 }
 
 // handleRemoteSync brings the registry in line with remote storage now

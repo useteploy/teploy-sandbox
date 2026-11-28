@@ -286,7 +286,8 @@ func (d *Driver) watchPaused(p *pausedInstance) {
 
 // SaveMemoryAndPause is run.PausedKeeper.SaveMemoryAndPause.
 func (d *Driver) SaveMemoryAndPause(ctx context.Context, runID, containerID, snapshotRef string) (*run.MemoryImage, bool, string, error) {
-	return d.saveMemory(ctx, runID, containerID, snapshotRef, d.StopGrace() > 0)
+	record, paused, _, note, err := d.saveMemory(ctx, runID, containerID, snapshotRef, d.StopGrace() > 0)
+	return record, paused, note, err
 }
 
 // ResumePaused is run.PausedKeeper.ResumePaused: resumes runID's paused VM in

@@ -524,6 +524,7 @@ func (s *Store) RekeySnapshot(ctx context.Context, req RekeySnapshotRequest) (Re
 		WrappedKey:         newHold.Wrapped,
 		CreatedAt:          manifest.CreatedAt,
 		Parent:             manifest.Parent,
+		DiskSnapshot:       manifest.DiskSnapshot,
 		GUID:               manifest.GUID,
 		ParentGUID:         manifest.ParentGUID,
 		Depth:              manifest.Depth,
@@ -655,7 +656,7 @@ func (s *Store) RekeySnapshot(ctx context.Context, req RekeySnapshotRequest) (Re
 		return RekeySnapshotResult{}, err
 	}
 	var recordGen uint64
-	if manifest.Purpose == PurposeStop && manifest.Run != "" {
+	if (manifest.Purpose == PurposeStop || manifest.Purpose == PurposeMemory) && manifest.Run != "" {
 		var oldHoldPtr *HoldKey
 		if hasOldHold {
 			oldHoldPtr = &oldHold
@@ -814,12 +815,12 @@ func (s *Store) rekeyRunStoppedRecord(ctx context.Context, runID, snapshotID, te
 		rec = &Record{
 			Version: pub.Version, Tenant: pub.Tenant, Run: pub.Run, KID: pub.KID,
 			Generation: pub.Generation, State: pub.State, Owner: pub.Owner, WrittenAt: pub.WrittenAt,
-			Snapshot: pub.Snapshot, Write: pub.Write, WrappedKey: opened.WrappedKey, opened: &opened, fmk: opened.FMKID, v2: true,
+			Snapshot: pub.Snapshot, MemorySnapshot: pub.MemorySnapshot, Write: pub.Write, WrappedKey: opened.WrappedKey, opened: &opened, fmk: opened.FMKID, v2: true,
 		}
 		if rec.State == RecordDestroyed {
 			return 0, 0, "", nil
 		}
-		if rec.Snapshot != snapshotID {
+		if rec.Snapshot != snapshotID && rec.MemorySnapshot != snapshotID {
 			// Record no longer points at this snapshot (e.g. an older ancestor).
 			return 0, 0, "", nil
 		}
@@ -896,7 +897,7 @@ func (s *Store) rekeyRunStoppedRecord(ctx context.Context, runID, snapshotID, te
 	public := RecordPublicV2{
 		Version: EnvelopeVersionV2, Tenant: tenant, Run: next.Run, KID: newHold.KID,
 		Generation: next.Generation, State: next.State, Owner: next.Owner,
-		WrittenAt: next.WrittenAt, Snapshot: next.Snapshot, Write: next.Write,
+		WrittenAt: next.WrittenAt, Snapshot: next.Snapshot, MemorySnapshot: next.MemorySnapshot, Write: next.Write,
 	}
 	publicBytes, err := json.Marshal(public)
 	if err != nil {
@@ -1338,7 +1339,7 @@ func (s *Store) Rewrap(ctx context.Context, opts RewrapOptions) (RewrapStats, er
 		pub := RecordPublicV2{
 			Version: EnvelopeVersionV2, Tenant: next.Tenant, Run: next.Run, KID: hold.KID,
 			Generation: next.Generation, State: next.State, Owner: next.Owner,
-			WrittenAt: next.WrittenAt, Snapshot: next.Snapshot, Write: next.Write,
+			WrittenAt: next.WrittenAt, Snapshot: next.Snapshot, MemorySnapshot: next.MemorySnapshot, Write: next.Write,
 		}
 		pubBytes, err := json.Marshal(pub)
 		if err != nil {

@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -80,6 +81,36 @@ type MemoryImage struct {
 	// say what changed.
 	Hypervisor string `json:"hypervisor,omitempty"`
 	Kernel     string `json:"kernel,omitempty"`
+}
+
+// RemoteMemoryMeta describes an off-host memory image paired with a run's
+// disk snapshot (R1). It travels inside the run's sealed record payload (never
+// carrying any host-local ZFS encryption key) so a resuming host can check
+// hostClass compatibility before fetching any memory chunks and verify the
+// authenticated stream SHA-256 pin.
+type RemoteMemoryMeta struct {
+	ID           string `json:"id"`
+	Disk         string `json:"disk"`
+	Class        string `json:"class"`
+	Hypervisor   string `json:"hypervisor,omitempty"`
+	Kernel       string `json:"kernel,omitempty"`
+	CPUs         int    `json:"cpus"`
+	MemoryMB     int    `json:"memoryMb"`
+	StreamSHA256 string `json:"streamSha256,omitempty"`
+	StoredBytes  int64  `json:"storedBytes,omitempty"`
+}
+
+func cloneRemoteMemoryMeta(m *RemoteMemoryMeta) *RemoteMemoryMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+func validRemoteMemoryMeta(m RemoteMemoryMeta) bool {
+	return memoryID(m.ID) && m.Class != "" && len(m.Class) <= 128 &&
+		m.Disk != "" && m.MemoryMB > 0 && m.CPUs > 0 && m.CPUs <= 4096
 }
 
 // What a stopped run says of its memory image (`memory.state` on the
@@ -174,6 +205,18 @@ type MemoryKeeper interface {
 	// MemoryNeedsBytes is the most an image of a guest of memoryMB may
 	// take on the pool.
 	MemoryNeedsBytes(memoryMB int) int64
+}
+
+// RemoteMemoryKeeper is an optional extension of MemoryKeeper implemented by
+// the VM driver when --vm-memory-snapshots is enabled (R1): it reports this
+// host's compatibility class, streams sealed memory images in/out as sparse
+// extent streams for off-host storage, and takes explicit memory checkpoints of
+// running VMs.
+type RemoteMemoryKeeper interface {
+	HostClass() string
+	ExportMemory(ctx context.Context, runID string, image *MemoryImage, w io.Writer) error
+	ImportMemory(ctx context.Context, runID, snapshotRef string, memoryMB, cpus int, r io.Reader) (*MemoryImage, error)
+	SaveMemoryCheckpoint(ctx context.Context, runID, containerID, snapshotRef string) (image *MemoryImage, pause time.Duration, note string, err error)
 }
 
 // PausedKeeper is an optional extension of MemoryKeeper implemented by a

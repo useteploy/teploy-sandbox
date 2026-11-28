@@ -64,6 +64,8 @@ const (
 	PurposeSnapshot = "snapshot"
 	// PurposeBase: a base image runs were created from.
 	PurposeBase = "base"
+	// PurposeMemory: a VM memory image paired with a run's disk snapshot (R1).
+	PurposeMemory = "memory"
 )
 
 // Manifest is one uploaded snapshot: a ZFS send stream, cut into chunks.
@@ -77,6 +79,9 @@ type Manifest struct {
 	// Parent is the snapshot the stream is incremental against; "" is a
 	// full stream. Restoring this snapshot needs Parent restored first.
 	Parent string `json:"parent,omitempty"`
+	// DiskSnapshot is the disk snapshot ID a PurposeMemory snapshot is paired
+	// with ("" for disk snapshots).
+	DiskSnapshot string `json:"diskSnapshot,omitempty"`
 	// GUID and ParentGUID are the ZFS identities of the snapshot and of
 	// the one its stream builds on: a host's own copy of a snapshot is
 	// only used in a chain when it is the very same snapshot.
@@ -837,7 +842,7 @@ func manifestOfPublic(opened *OpenedPublicV2) *Manifest {
 	public := opened.Manifest()
 	return &Manifest{
 		Version: public.Version, ID: public.ID, Purpose: public.Purpose, Run: public.Run, CreatedAt: public.CreatedAt,
-		Parent: public.Parent, GUID: public.GUID, ParentGUID: public.ParentGUID, Depth: public.Depth,
+		Parent: public.Parent, DiskSnapshot: public.DiskSnapshot, GUID: public.GUID, ParentGUID: public.ParentGUID, Depth: public.Depth,
 		Attempt: public.Attempt, ChunkBytes: public.ChunkBytes, Chunks: public.Chunks,
 		StreamBytes: public.StreamBytes, StoredBytes: public.StoredBytes,
 		Tenant: public.Tenant, KID: public.KID, WrappedKey: opened.WrappedKey,
@@ -850,7 +855,7 @@ func publicOf(manifest *Manifest) ManifestPublicV2 {
 	return ManifestPublicV2{
 		Version: EnvelopeVersionV2, ID: manifest.ID, Purpose: manifest.Purpose, Tenant: manifest.Tenant, Run: manifest.Run,
 		KID: manifest.KID, CreatedAt: manifest.CreatedAt,
-		Parent: manifest.Parent, GUID: manifest.GUID, ParentGUID: manifest.ParentGUID, Depth: manifest.Depth,
+		Parent: manifest.Parent, DiskSnapshot: manifest.DiskSnapshot, GUID: manifest.GUID, ParentGUID: manifest.ParentGUID, Depth: manifest.Depth,
 		Attempt: manifest.Attempt, ChunkBytes: manifest.ChunkBytes, Chunks: manifest.Chunks,
 		StreamBytes: manifest.StreamBytes, StoredBytes: manifest.StoredBytes,
 	}
@@ -1237,6 +1242,17 @@ func (s *Store) Upload(ctx context.Context, manifest Manifest, key Key, stream i
 			return nil, fmt.Errorf("%w: a base image is purpose %s under a base image's ID, and this is purpose %s under %q", ErrCorrupt, PurposeBase, manifest.Purpose, manifest.ID)
 		}
 	}
+	if manifest.Purpose == PurposeMemory {
+		if !validID(manifest.ID) || IsBaseID(manifest.ID) {
+			return nil, fmt.Errorf("%w: memory snapshot ID %q is invalid", ErrCorrupt, manifest.ID)
+		}
+		if manifest.Parent != "" || manifest.Depth != 0 {
+			return nil, fmt.Errorf("%w: memory snapshot %s must be a full stream without a parent", ErrCorrupt, manifest.ID)
+		}
+		if !validID(manifest.DiskSnapshot) || IsBaseID(manifest.DiskSnapshot) {
+			return nil, fmt.Errorf("%w: memory snapshot %s must name a valid paired disk snapshot", ErrCorrupt, manifest.ID)
+		}
+	}
 	return s.upload(ctx, manifest, dataKey{key}, stream)
 }
 
@@ -1283,8 +1299,18 @@ func (s *Store) UploadV2(ctx context.Context, manifest Manifest, hold *HoldKey, 
 	}
 	switch manifest.Purpose {
 	case PurposeStop, PurposeSnapshot:
+		if manifest.DiskSnapshot != "" {
+			return nil, fmt.Errorf("%w: non-memory snapshot %s must not set diskSnapshot", ErrCorrupt, manifest.ID)
+		}
+	case PurposeMemory:
+		if manifest.Parent != "" || manifest.Depth != 0 {
+			return nil, fmt.Errorf("%w: memory snapshot %s must be a full stream without a parent", ErrCorrupt, manifest.ID)
+		}
+		if !validID(manifest.DiskSnapshot) || IsBaseID(manifest.DiskSnapshot) {
+			return nil, fmt.Errorf("%w: memory snapshot %s must name a valid paired disk snapshot", ErrCorrupt, manifest.ID)
+		}
 	default:
-		return nil, fmt.Errorf("%w: the snapshot of a tenant run has purpose %s or %s, and this is %q", ErrCorrupt, PurposeStop, PurposeSnapshot, manifest.Purpose)
+		return nil, fmt.Errorf("%w: the snapshot of a tenant run has purpose %s, %s or %s, and this is %q", ErrCorrupt, PurposeStop, PurposeSnapshot, PurposeMemory, manifest.Purpose)
 	}
 	if hold.Tenant != manifest.Tenant || hold.Run != manifest.Run {
 		return nil, fmt.Errorf("%w: the hold key is the key of run %s of tenant %s, and the manifest is of run %s of tenant %s",

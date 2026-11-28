@@ -5431,3 +5431,18 @@ no condemned copy.
   (`TestCheckpoint*`) plus a `vmintegration` test
   (`vm_checkpoint_integration_test.go`); **not run live** on bare metal
   or real S3 yet.
+- **R1 off-host memory images & explicit memory checkpoints
+  (`--vm-memory-checkpoint-min`, `POST /v1/runs/{id}/checkpoint`, `hostClass`):**
+  sparse `SEEK_DATA`/`SEEK_HOLE` + zero-page-skipping extent-stream format,
+  `PurposeMemory` under v2 hold keys (never FMK / never `base-`), manifest
+  `diskSnapshot` + record `memorySnapshot` pairing, same-round GC condemnation
+  when a paired disk snapshot is condemned, `RekeyBulk`/`Rotate`/`Rewrap`
+  preservation, `hostClass` in `GET /v1/capacity` (omitted when
+  `--vm-memory-snapshots` is off), cross-host memory restore with zero-fetch
+  disk fallback on class mismatch and corrupt-image disk fallback, rate-limited
+  explicit memory checkpoints, and key custody adversarial tests 1, 2, 6, and 14
+  extended to `PurposeMemory`. Verified with `-race` unit/fake suites
+  (`TestMemoryStream*`, `TestMemorySnapshot*`, `TestMemoryCustodyAdversarial*`,
+  `TestR1*`, `TestServeMemoryCheckpointMinFlags`) plus a `vmintegration` test
+  scaffold (`vm_r1_memory_integration_test.go`); **not run live** on bare metal
+  or real S3 yet.

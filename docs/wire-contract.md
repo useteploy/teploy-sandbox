@@ -139,6 +139,7 @@ resumed on another daemon from remote storage starts at zero there, as
 | `runs` | `{running, stopped, stoppedRemote?}`; `stoppedRemote` only with remote storage |
 | `allocated` | `{cpus, memoryMb}`: the limits of running runs (and of the warm pool), not measured use |
 | `warmPool` | Only with a VM warm pool: `{sizes: [{cpus, memoryMb, target, ready, booting}]}` |
+| `hostClass` | Only with `--vm-memory-snapshots`: SHA-256 compatibility digest (arch, host kernel, CPU, hypervisor binary/version, guest kernel) for cross-host memory restore placement |
 | `access` | Only with access on: `{enabled: true, streams, streamsMax}` |
 | `disk` | Optional: `{kind, name, usedBytes, freeBytes}`. `kind` `zfs-pool` (VM driver; `name` is the pool) or `docker-data-dir` (Docker; `name` is the data root's path from `docker info`, statfs'd on the daemon's own filesystem: right only for a daemon on the Docker host, wrong or absent against a remote Docker or a Docker VM). `freeBytes` is what can still be written. Absent when the probe fails or takes over 5 s |
 
@@ -152,6 +153,7 @@ resumed on another daemon from remote storage starts at zero there, as
 | `POST /v1/runs/{id}/stop` | | 200, the run (`state: "stopped"`) | 404, 409 |
 | `POST /v1/runs/{id}/resume` | `{ttlSec?, takeover?}` | 200, the run | 400, 404, 409, 503 |
 | `POST /v1/runs/{id}/fork` | `{ttlSec?, labels?, onExpire?, checkpointSec?, count?, force?}` | 201, the new run; with `count` > 1, `{runs: [run, ...]}` | 400, 404, 409, 500, 503 |
+| `POST /v1/runs/{id}/checkpoint` | `{memory?}` | 201 `{checkpoint: {at, snapshot, pauseMs, storedBytes?, incremental?, memory?, memoryImage?, memoryStoredBytes?}}` | 400, 404, 409, 429 |
 
 `checkpointSec` (optional; minimum `60`, at most `--checkpoint-interval`)
 sets a per-run periodic disk checkpoint cadence on create or fork (0 or

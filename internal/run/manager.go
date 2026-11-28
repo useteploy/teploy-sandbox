@@ -53,6 +53,9 @@ var (
 	// may. Nothing is wrong with the request; another daemon, or a later
 	// attempt, can take it.
 	ErrAtCapacity = errors.New("at capacity")
+	// ErrTooManyRequests: a per-run rate limit was exceeded (e.g. explicit
+	// memory checkpoints requested faster than --vm-memory-checkpoint-min).
+	ErrTooManyRequests = errors.New("too many requests")
 )
 
 // Network tiers. The wire accepts "egress" as an alias for
@@ -248,7 +251,15 @@ type Run struct {
 	// All guarded by Manager.mu, and replaced, never mutated.
 	memory        *MemoryImage
 	memoryNote    *memoryNote
-	resumedFrom   string
+	// remoteMemory describes the off-host memory image paired with this run's
+	// current stop or explicit memory checkpoint (R1, no host-local key).
+	remoteMemory *RemoteMemoryMeta
+	// checkpointMemory is the most recent local memory image captured by an
+	// explicit running-run memory checkpoint; released on next checkpoint,
+	// stop, or destroy.
+	checkpointMemory       *MemoryImage
+	lastMemoryCheckpointAt time.Time
+	resumedFrom            string
 	paused        bool
 	pausedEvicted bool
 	// forkView is how this run was made, when it is a fork's child made
@@ -431,8 +442,12 @@ type Manager struct {
 	// MemorySettle bounds how long a stop that dropped a memory image
 	// for room waits for the pool to show it when the pool's reading
 	// has not moved (memory.go); zero is DefaultMemorySettle.
-	MemorySettle   time.Duration
-	pausedHookOnce sync.Once
+	MemorySettle time.Duration
+	// MemoryCheckpointMin is the minimum interval between explicit memory
+	// checkpoints (POST /v1/runs/{id}/checkpoint {memory: true}) per run
+	// (--vm-memory-checkpoint-min); zero uses DefaultMemoryCheckpointMin (10m).
+	MemoryCheckpointMin time.Duration
+	pausedHookOnce      sync.Once
 
 	mu   sync.Mutex
 	runs map[string]*Run
@@ -1287,6 +1302,7 @@ func (m *Manager) destroyRunning(ctx context.Context, id string, current *Run) e
 	m.execLog.dropRun(id)
 	m.releaseWarm(current)
 	m.eraseHoldKey(id, current.remoteKID)
+	m.releaseMemory(current.checkpointMemory)
 	if len(current.images) > 0 || current.base != "" || len(current.checkpoints) > 0 {
 		// The container is gone, so the snapshots it was created from (and any
 		// local checkpoints) can go too; the registry stops listing them as owned.

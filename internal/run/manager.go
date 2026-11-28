@@ -255,6 +255,19 @@ type Run struct {
 	// by a driver that keeps memory images (fork_memory.go). Guarded by
 	// Manager.mu, set before the run is registered and never mutated.
 	forkView *ForkView
+
+	// Periodic disk checkpoints (checkpoint.go). Guarded by Manager.mu.
+	checkpointInterval    time.Duration
+	nextCheckpointAt      time.Time
+	checkpoints           []string
+	lastCheckpoint        *CheckpointInfo
+	lastCapturedAt        time.Time
+	lastCapturedPauseMs   int64
+	capturing             bool
+	captureDone           chan struct{}
+	checkpointUploading   bool
+	checkpointAdvancing   bool
+	checkpointAdvanceDone chan struct{}
 }
 
 // RunUsage is what a run has consumed so far.
@@ -317,6 +330,9 @@ type CreateRequest struct {
 	// OnExpire is "destroy" (or absent) to remove the run at its deadline,
 	// "stop" to stop it there instead (see Manager.Stop).
 	OnExpire string `json:"onExpire,omitempty"`
+	// CheckpointSec optionally overrides the daemon's --checkpoint-interval
+	// for this run (minimum 60, at most --checkpoint-interval; 0 inherits).
+	CheckpointSec int `json:"checkpointSec,omitempty"`
 	// ID optionally supplies the run's ULID (required in pushed key-custody
 	// mode so Cloud's wrapped hold key binds to the run ID).
 	ID string `json:"id,omitempty"`
@@ -399,6 +415,10 @@ type Manager struct {
 	// samples nothing.
 	UsageInterval time.Duration
 	usageRounds   atomic.Uint64
+	// CheckpointInterval is the daemon's default (and maximum) periodic disk
+	// checkpoint cadence (--checkpoint-interval); zero disables periodic
+	// checkpoints.
+	CheckpointInterval time.Duration
 	// Transfers is how many uploads and restores run at once
 	// (DefaultTransfers when zero); with more than one, uploads take at
 	// most all but one of them. Set before the first one.
@@ -657,14 +677,22 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Run, error) {
 		boot.warm = &WarmRequest{Repo: slug, Path: path}
 	}
 
+	checkpointInterval, err := m.resolveCheckpointInterval(req.CheckpointSec, 0)
+	if err != nil {
+		return nil, err
+	}
 	run := &Run{
-		Image:       req.Image,
-		CreatedAt:   now,
-		ExpiresAt:   now.Add(ttl),
-		Labels:      maps.Clone(req.Labels),
-		OnExpire:    onExpire,
-		tenant:      tenant,
-		remoteBases: cloneBases(req.Bases),
+		Image:              req.Image,
+		CreatedAt:          now,
+		ExpiresAt:          now.Add(ttl),
+		Labels:             maps.Clone(req.Labels),
+		OnExpire:           onExpire,
+		tenant:             tenant,
+		remoteBases:        cloneBases(req.Bases),
+		checkpointInterval: checkpointInterval,
+	}
+	if checkpointInterval > 0 {
+		run.nextCheckpointAt = now.Add(checkpointInterval)
 	}
 	// Supply ephemeral open keys (if any) for snapshot:<id> restore, dropped
 	// before Create returns.
@@ -1115,6 +1143,7 @@ func (m *Manager) viewLocked(run *Run) *Run {
 	}
 	m.accessViewLocked(run, &view)
 	m.memoryViewLocked(run, &view)
+	m.checkpointViewLocked(run, &view)
 	m.custodyViewLocked(run, &view)
 	return &view
 }
@@ -1182,27 +1211,43 @@ var errNotDue = errors.New("run is no longer due")
 // works from List copies, and a run that was resumed or stopped since the
 // copy was taken must not be deleted for a deadline it no longer has.
 func (m *Manager) destroyIf(ctx context.Context, id string, due func(*Run) bool) error {
-	m.mu.Lock()
-	current, ok := m.runs[id]
-	if !ok {
+	for {
+		if err := m.waitCapture(ctx, id); err != nil {
+			return err
+		}
+		if err := m.waitCheckpointAdvance(ctx, id); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		current, ok := m.runs[id]
+		if !ok {
+			m.mu.Unlock()
+			return ErrNotFound
+		}
+		if current.capturing || current.checkpointAdvancing {
+			m.mu.Unlock()
+			continue
+		}
+		if current.exclusive || current.removing {
+			m.mu.Unlock()
+			return ErrBusy
+		}
+		if due != nil && !due(current) {
+			m.mu.Unlock()
+			return errNotDue
+		}
+		current.removing = true
+		if current.State == StateStopped {
+			stopped := *current
+			m.mu.Unlock()
+			return m.destroyStopped(ctx, &stopped)
+		}
 		m.mu.Unlock()
-		return ErrNotFound
+		return m.destroyRunning(ctx, id, current)
 	}
-	if current.exclusive || current.removing {
-		m.mu.Unlock()
-		return ErrBusy
-	}
-	if due != nil && !due(current) {
-		m.mu.Unlock()
-		return errNotDue
-	}
-	current.removing = true
-	if current.State == StateStopped {
-		stopped := *current
-		m.mu.Unlock()
-		return m.destroyStopped(ctx, &stopped)
-	}
-	m.mu.Unlock()
+}
+
+func (m *Manager) destroyRunning(ctx context.Context, id string, current *Run) error {
 	// Its access streams end before its VM does.
 	m.closeAccessRun(id, "destroyed")
 	// Revoke egress immediately; keep the volume/registry until removal succeeds.
@@ -1242,10 +1287,12 @@ func (m *Manager) destroyIf(ctx context.Context, id string, due func(*Run) bool)
 	m.execLog.dropRun(id)
 	m.releaseWarm(current)
 	m.eraseHoldKey(id, current.remoteKID)
-	if len(current.images) > 0 || current.base != "" {
-		// The container is gone, so the snapshots it was created from can
-		// go too; the registry stops listing them as owned.
-		m.releaseImages(append(slices.Clone(current.images), current.base))
+	if len(current.images) > 0 || current.base != "" || len(current.checkpoints) > 0 {
+		// The container is gone, so the snapshots it was created from (and any
+		// local checkpoints) can go too; the registry stops listing them as owned.
+		refs := append(slices.Clone(current.images), current.checkpoints...)
+		refs = append(refs, current.base)
+		m.releaseImages(refs)
 		m.persist()
 	}
 	if owed {
@@ -1267,43 +1314,101 @@ func (m *Manager) destroyIf(ctx context.Context, id string, due func(*Run) bool)
 // so there is no window in which a finishing recoverable exec can let a
 // plain exec or WriteFile slip past force.
 func (m *Manager) beginCaptureFor(id string, force bool) (*Run, func(), error) {
+	return m.beginCaptureForCtx(context.Background(), id, force)
+}
+
+func (m *Manager) beginCaptureForCtx(ctx context.Context, id string, force bool) (*Run, func(), error) {
 	if !force {
-		return m.beginCapture(id)
+		return m.beginCaptureCtx(ctx, id)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	current, ok := m.runs[id]
-	if !ok {
-		return nil, nil, ErrNotFound
+	for {
+		m.mu.Lock()
+		current, ok := m.runs[id]
+		if !ok {
+			m.mu.Unlock()
+			return nil, nil, ErrNotFound
+		}
+		if current.State == StateStopped {
+			m.mu.Unlock()
+			return nil, nil, stoppedErr(id)
+		}
+		if current.capturing {
+			wait := current.captureDone
+			m.mu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			continue
+		}
+		if current.checkpointAdvancing {
+			wait := current.checkpointAdvanceDone
+			m.mu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			continue
+		}
+		if current.pendingCleanup || current.exclusive || current.removing || current.execs > current.recoverableExecs {
+			m.mu.Unlock()
+			return nil, nil, ErrBusy
+		}
+		current.exclusive = true
+		snapshot := *current
+		m.mu.Unlock()
+		return &snapshot, func() { m.mu.Lock(); current.exclusive = false; m.mu.Unlock() }, nil
 	}
-	if current.State == StateStopped {
-		return nil, nil, stoppedErr(id)
-	}
-	if current.pendingCleanup || current.exclusive || current.removing || current.execs > current.recoverableExecs {
-		return nil, nil, ErrBusy
-	}
-	current.exclusive = true
-	snapshot := *current
-	return &snapshot, func() { m.mu.Lock(); current.exclusive = false; m.mu.Unlock() }, nil
 }
 
 // beginCapture excludes mutable admissions, lease takeover and teardown.
 func (m *Manager) beginCapture(id string) (*Run, func(), error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	current, ok := m.runs[id]
-	if !ok {
-		return nil, nil, ErrNotFound
+	return m.beginCaptureCtx(context.Background(), id)
+}
+
+func (m *Manager) beginCaptureCtx(ctx context.Context, id string) (*Run, func(), error) {
+	for {
+		m.mu.Lock()
+		current, ok := m.runs[id]
+		if !ok {
+			m.mu.Unlock()
+			return nil, nil, ErrNotFound
+		}
+		if current.State == StateStopped {
+			m.mu.Unlock()
+			return nil, nil, stoppedErr(id)
+		}
+		if current.capturing {
+			wait := current.captureDone
+			m.mu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			continue
+		}
+		if current.checkpointAdvancing {
+			wait := current.checkpointAdvanceDone
+			m.mu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			continue
+		}
+		if current.pendingCleanup || current.exclusive || current.removing || current.execs > 0 {
+			m.mu.Unlock()
+			return nil, nil, ErrBusy
+		}
+		current.exclusive = true
+		snapshot := *current
+		m.mu.Unlock()
+		return &snapshot, func() { m.mu.Lock(); current.exclusive = false; m.mu.Unlock() }, nil
 	}
-	if current.State == StateStopped {
-		return nil, nil, stoppedErr(id)
-	}
-	if current.pendingCleanup || current.exclusive || current.removing || current.execs > 0 {
-		return nil, nil, ErrBusy
-	}
-	current.exclusive = true
-	snapshot := *current
-	return &snapshot, func() { m.mu.Lock(); current.exclusive = false; m.mu.Unlock() }, nil
 }
 
 type freezer interface {
@@ -1359,7 +1464,7 @@ func (m *Manager) Snapshot(ctx context.Context, id string) (string, error) {
 // lands or SnapshotRetry passes — the answer's ID names it in remote
 // storage either way, and the listing says whether it ever arrived.
 func (m *Manager) SnapshotRemote(ctx context.Context, id string) (string, *SnapshotRemote, error) {
-	current, release, err := m.beginCapture(id)
+	current, release, err := m.beginCaptureCtx(ctx, id)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1528,7 +1633,7 @@ func (m *Manager) CommitWarm(ctx context.Context, id string, repo string) (resul
 	if m.Cache == nil {
 		return nil, fmt.Errorf("%w: this daemon has no cache store (serve --cache-root)", ErrBadRequest)
 	}
-	current, release, err := m.beginCapture(id)
+	current, release, err := m.beginCaptureCtx(ctx, id)
 	if err != nil {
 		return nil, err
 	}

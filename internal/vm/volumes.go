@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -331,6 +332,48 @@ func (v *Volumes) Capture(ctx context.Context, name, ref string, quiesce func() 
 	// let them go if nothing needs them.
 	v.collectLogged(holderCtx, holder)
 	return nil
+}
+
+// WrittenSince reports the number of bytes written to the run volume name
+// since snapshotRef (or since its origin snapshot when snapshotRef is "").
+// A value of 0 means the disk has not changed since snapshotRef and a periodic
+// checkpoint can be skipped without pausing the VM.
+func (v *Volumes) WrittenSince(ctx context.Context, name, snapshotRef string) (int64, error) {
+	if !runNameShape.MatchString(name) {
+		return 0, fmt.Errorf("refusing to inspect volume named %q", name)
+	}
+	volume := v.runVolume(name)
+	prop := "written"
+	if snapshotRef != "" && v.OwnsRef(snapshotRef) {
+		ds, err := v.zfs.Dataset(ctx, volume)
+		if err != nil {
+			return 0, err
+		}
+		if ds.Origin != snapshotRef {
+			// Another snapshot/fork moved the volume's origin since
+			// snapshotRef. Ask ZFS for written@<snapshotRef>; if that fails
+			// (e.g. snapshotRef is no longer a direct ancestor), report dirty
+			// so the checkpoint is not falsely skipped.
+			raw, err := v.zfs.Property(ctx, volume, "written@"+snapshotRef)
+			if err != nil {
+				return 1, nil
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err != nil {
+				return 1, nil
+			}
+			return max(n, 0), nil
+		}
+	}
+	raw, err := v.zfs.Property(ctx, volume, prop)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s of %s (%q): %w", prop, volume, raw, err)
+	}
+	return max(n, 0), nil
 }
 
 // budget is a deadline of captureTimeout for one visit to the pool's

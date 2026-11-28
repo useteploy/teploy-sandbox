@@ -48,9 +48,10 @@ const (
 	PurposeSnapshot = "snapshot"
 )
 
-// RemoteState is the off-host side of a stopped run.
+// RemoteState is the off-host side of a run (stopped runs, superseded runs,
+// and running runs with a completed periodic checkpoint).
 type RemoteState struct {
-	State string `json:"state"`
+	State string `json:"state,omitempty"`
 	// Generation is the generation of the run's remote record this
 	// daemon last wrote or read.
 	Generation uint64 `json:"generation,omitempty"`
@@ -67,6 +68,9 @@ type RemoteState struct {
 	UploadMs    int64      `json:"uploadMs,omitempty"`
 	Incremental bool       `json:"incremental,omitempty"`
 	DurableAt   *time.Time `json:"durableAt,omitempty"`
+	// LastCheckpoint describes the most recent periodic disk checkpoint
+	// (omitted unless periodic checkpoints ran for this run).
+	LastCheckpoint *CheckpointInfo `json:"lastCheckpoint,omitempty"`
 	// Error is why the last publish failed.
 	Error string `json:"error,omitempty"`
 	// Damage is the chunk a read found not to be the chunk that was
@@ -199,6 +203,11 @@ type UploadResult struct {
 	// Already: the snapshot was in remote storage; nothing was sent.
 	Already bool
 	Took    time.Duration
+	// Key custody pin of the uploaded manifest (populated in custody mode so
+	// running-record checkpoints pin the exact manifest written without a
+	// second bucket read).
+	KID          string
+	StreamSHA256 string
 }
 
 // RotateStats is what one master-key rotation pass did. Nothing was

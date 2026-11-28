@@ -466,6 +466,9 @@ func (m *Manager) writeAccessThrough(ctx context.Context, id string) error {
 // writeAccessHeld is writeAccessThrough for a caller that holds the run's
 // exclusivity already (a resume, a reconcile).
 func (m *Manager) writeAccessHeld(ctx context.Context, id string) error {
+	if err := m.waitCheckpointAdvance(ctx, id); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	live, ok := m.runs[id]
 	if !ok {
@@ -599,6 +602,9 @@ func (m *Manager) adoptUnconfirmed(ctx context.Context, id, snapshot string) (ui
 	}
 	if err != nil {
 		return 0, remoteErr(err)
+	}
+	if latest.Mine && latest.State == RecordRunning {
+		return 0, fmt.Errorf("%w: run %s has an unpublished stop ahead of a running checkpoint record; wait for publish", ErrBusy, id)
 	}
 	if !latest.Mine || latest.State != RecordStopped || latest.Snapshot != snapshot {
 		return 0, fmt.Errorf("%w: remote storage has generation %d of the run's record (%s, by %s), which this daemon did not know it wrote", ErrRemoteConflict, latest.Generation, latest.State, latest.Owner)

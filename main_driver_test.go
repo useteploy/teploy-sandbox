@@ -71,3 +71,37 @@ func TestServeStopGraceFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestServeCheckpointIntervalFlags(t *testing.T) {
+	dir := t.TempDir()
+	token := filepath.Join(dir, "token")
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "negative",
+			args: []string{"--driver", "vm", "--checkpoint-interval", "-1s", "--token-file", token},
+			want: "checkpoint-interval must not be negative",
+		},
+		{
+			name: "docker driver",
+			args: []string{"--driver", "docker", "--checkpoint-interval", "2m", "--token-file", token},
+			want: "checkpoint-interval: periodic disk checkpoints are the vm driver's",
+		},
+		{
+			name: "below minimum",
+			args: []string{"--driver", "vm", "--checkpoint-interval", "30s", "--token-file", token},
+			want: "checkpoint-interval must be at least",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := serve(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

@@ -1175,6 +1175,7 @@ func Serve(ctx context.Context, addr string, s *Server, reapInterval time.Durati
 func ServeTLS(ctx context.Context, addr, tlsCert, tlsKey string, s *Server, reapInterval time.Duration) error {
 	s.Manager.StartReaper(ctx, reapInterval)
 	s.Manager.StartUsageSampler(ctx)
+	s.Manager.StartCheckpointer(ctx)
 	httpServer := &http.Server{Addr: addr, Handler: s.Handler()}
 	if tlsCert != "" || tlsKey != "" {
 		httpServer.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}

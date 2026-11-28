@@ -71,6 +71,7 @@ Usage:
                        [--vm-disk-mbps 256] [--vm-disk-iops 16000] [--vm-net-mbit 200] [--vm-net-connections 4096]
                        [--vm-max-runs 0] [--vm-warm 2x2048=3,...] [--vm-warm-boots 2] [--vm-warm-headroom-mb 1024]
                        [--vm-memory-snapshots [--vm-image-dataset POOL/teploy-img] [--vm-stop-grace 0s] [--remote-host-secret-file PATH]]
+                       [--checkpoint-interval 0s]
                        [--remote-endpoint https://s3.example.com --remote-bucket NAME --remote-key-file PATH
                         [--remote-kms local|pushed] [--remote-legacy-read]
                         [--remote-prefix P] [--remote-region us-east-1] [--remote-path-style]
@@ -163,6 +164,8 @@ func serve(args []string) error {
 		"a file holding this host's secret (32 random bytes, made 0600 the first time it is needed): what is sealed for this host alone, today the keys of the vm driver's memory images. Keep it outside --state-dir and out of backups; losing it loses nothing durable (every memory image becomes unusable, and the runs resume from their disks)")
 	usageInterval := flags.Duration("usage-interval", envDuration("SBX_USAGE_INTERVAL", 0),
 		"how often each running run's CPU, network and disk usage is sampled into its usage field; 0 (default) samples nothing")
+	checkpointInterval := flags.Duration("checkpoint-interval", envDuration("SBX_CHECKPOINT_INTERVAL", 0),
+		"vm driver: how often running runs take a periodic crash-consistent disk checkpoint (default 0, off; minimum 60s when set); acts as both the default cadence and per-run checkpointSec cap")
 	recoverableMax := flags.Duration("exec-recoverable-max-timeout", envDuration("SBX_EXEC_RECOVERABLE_MAX_TIMEOUT", run.DefaultRecoverableMaxTimeout),
 		"the longest timeoutSec a recoverable exec may ask for (each holds one of the daemon's 64 recoverable-exec slots until it ends); at most 24h")
 	remote := addRemoteFlags(flags)
@@ -206,6 +209,17 @@ func serve(args []string) error {
 		}
 		if !*vmMemorySnapshots {
 			return errors.New("vm-stop-grace requires --vm-memory-snapshots")
+		}
+	}
+	if *checkpointInterval < 0 {
+		return errors.New("checkpoint-interval must not be negative")
+	}
+	if *checkpointInterval > 0 {
+		if *driverName != driverVM {
+			return errors.New("checkpoint-interval: periodic disk checkpoints are the vm driver's (--driver vm)")
+		}
+		if *checkpointInterval < run.MinCheckpointInterval {
+			return fmt.Errorf("checkpoint-interval must be at least %s (or 0 to disable)", run.MinCheckpointInterval)
 		}
 	}
 	if *vmMemorySnapshots {
@@ -501,6 +515,7 @@ func serve(args []string) error {
 		return err
 	}
 	manager.UsageInterval = *usageInterval
+	manager.CheckpointInterval = *checkpointInterval
 	if *recoverableMax <= 0 || *recoverableMax > run.MaxTTL {
 		return fmt.Errorf("exec-recoverable-max-timeout: must be more than 0 and at most %s, got %s", run.MaxTTL, *recoverableMax)
 	}

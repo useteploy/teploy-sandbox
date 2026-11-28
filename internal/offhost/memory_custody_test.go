@@ -665,3 +665,52 @@ func TestMemoryDownloadIsHeldToThePinnedStreamHash(t *testing.T) {
 		})
 	}
 }
+
+// DownloadMemory refuses an image that is not the run's, not the
+// tenant's, or not the one paired with the disk snapshot asked for,
+// before a byte is written. The host here holds both tenants' keys, so
+// only the checks stand between a tenant and another's memory.
+func TestMemoryDownloadRefusesWhatItWasNotAskedFor(t *testing.T) {
+	ctx := context.Background()
+	objs := offhosttest.NewMemory()
+	store, _, src := newCustodyMemoryStore(t, objs)
+	const (
+		runA  = "01JASK00000000000000000001"
+		runB  = "01JASK00000000000000000002"
+		disk1 = "01jaskdsk00000000000000001"
+		disk2 = "01jaskdsk00000000000000002"
+		memA  = "01jaskmem00000000000000001"
+	)
+	holdA, err := src.Mint("tenant-a", runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holdA.Zero()
+	holdB, err := src.Mint("tenant-b", runB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holdB.Zero()
+	payload := "tenant-a-s-memory"
+	if _, err := store.UploadV2(ctx, Manifest{ID: memA, Purpose: PurposeMemory, Run: runA, Tenant: "tenant-a", DiskSnapshot: disk1, GUID: "9"}, &holdA, strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(store, newPool(), Config{Daemon: "host-b"}, quiet())
+	right := run.DownloadMemoryRequest{ID: memA, Run: runA, DiskID: disk1, Tenant: "tenant-a"}
+	for name, wrong := range map[string]func(*run.DownloadMemoryRequest){
+		"asked for as another run's":           func(r *run.DownloadMemoryRequest) { r.Run = runB },
+		"asked for as another tenant's":        func(r *run.DownloadMemoryRequest) { r.Tenant = "tenant-b" },
+		"asked for with another disk snapshot": func(r *run.DownloadMemoryRequest) { r.DiskID = disk2 },
+	} {
+		request := right
+		wrong(&request)
+		var dst bytes.Buffer
+		if err := svc.DownloadMemory(ctx, request, &dst); !errors.Is(err, ErrCorrupt) || dst.Len() != 0 {
+			t.Errorf("%s: %v, %d bytes written; want ErrCorrupt and none", name, err, dst.Len())
+		}
+	}
+	var dst bytes.Buffer
+	if err := svc.DownloadMemory(ctx, right, &dst); err != nil || dst.String() != payload {
+		t.Fatalf("asked for as what it is: %v, %q", err, dst.String())
+	}
+}

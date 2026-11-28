@@ -378,6 +378,21 @@ up raw: `zfs send -R` refuses a tree with one in it unless `-w`, its key
 loaded or not, and a plain send of an image alone needs its key loaded,
 which a stopped run's never is (measured on ZFS 2.3.9).
 
+`--vm-stop-grace` (`SBX_VM_STOP_GRACE`; default `0`, off; requires
+`--driver vm` and `--vm-memory-snapshots`) keeps a stopped run's VM
+paused in place for up to the configured duration after its disk
+snapshot and encrypted memory image are saved and sealed. Resuming
+within the grace calls `vm.resume` and steps the guest's wall clock,
+keeping the VM's network slot, IP, MAC, and egress proxy (`resumedFrom:
+"paused"`, and `memory.paused: true` while held). Paused VMs share the
+`--vm-warm-headroom-mb` `MemAvailable` floor with the warm pool and
+yield LRU (oldest stopped first) whenever host memory drops below that
+floor, an incoming create or resume needs a `--vm-max-runs` slot or RAM,
+the grace expires, or the run is destroyed, superseded, or dropped from
+local storage. Because the disk snapshot and memory image are already
+saved before the grace starts, evicting a paused VM never loses data —
+the next resume falls back seamlessly to `"memory"` (or `"disk"`).
+
 The hypervisor that writes an image is treated as taken over, as every
 hypervisor is. The image is sealed before the VM runs again (taken out
 of the VM's reach, made root's and read-only), and anything but the three

@@ -32,6 +32,9 @@ import (
 // `resumedFrom` says. Only a driver that keeps memory images reports
 // it: without one every resume boots from the disk, as it always did.
 const (
+	// ResumedFromPaused: the VM was still paused in its stop grace period
+	// and resumed directly in place, keeping its slot and address.
+	ResumedFromPaused = "paused"
 	// ResumedFromMemory: the VM was restored from its saved memory.
 	ResumedFromMemory = "memory"
 	// ResumedFromDisk: the VM booted from the stop snapshot.
@@ -101,6 +104,9 @@ type MemoryView struct {
 	State string `json:"state"`
 	// Image is the image's ID when one is kept.
 	Image string `json:"image,omitempty"`
+	// Paused is true while the run's VM is kept paused in its --vm-stop-grace
+	// window (omitted when false or when --vm-stop-grace is off).
+	Paused bool `json:"paused,omitempty"`
 	// Error says why none is kept, when none is.
 	Error string `json:"error,omitempty"`
 }
@@ -170,6 +176,21 @@ type MemoryKeeper interface {
 	MemoryNeedsBytes(memoryMB int) int64
 }
 
+// PausedKeeper is an optional extension of MemoryKeeper implemented by a
+// driver with --vm-stop-grace enabled: after saving the disk snapshot and
+// memory image at stop, the VM is kept paused in place for up to StopGrace
+// while host MemAvailable stays above the shared headroom floor, and is
+// evicted LRU under memory pressure or capacity demand without losing state.
+type PausedKeeper interface {
+	StopGrace() time.Duration
+	SetPausedEvictHook(fn func(runID string))
+	SaveMemoryAndPause(ctx context.Context, runID, containerID, snapshotRef string) (image *MemoryImage, paused bool, note string, err error)
+	ResumePaused(ctx context.Context, runID, snapshotRef string) (containerID string, ok bool, err error)
+	EvictPaused(ctx context.Context, runID string) (evicted bool, err error)
+	EvictExpiredOrPressuredPaused(ctx context.Context) []string
+	EvictAllPaused(ctx context.Context)
+}
+
 // ErrMemoryNotTried is wrapped by the error of a resume that was refused
 // before it reached the run's memory image, as a create is refused
 // before anything is allocated: at capacity, or for a request this
@@ -225,25 +246,82 @@ func (m *Manager) memoryViewLocked(run *Run, view *Run) {
 	switch {
 	case run.State != StateStopped:
 	case run.memory != nil:
-		view.Memory = &MemoryView{State: MemorySaved, Image: run.memory.ID}
+		view.Memory = &MemoryView{State: MemorySaved, Image: run.memory.ID, Paused: run.paused}
 	case run.memoryNote != nil:
-		view.Memory = &MemoryView{State: run.memoryNote.State, Error: run.memoryNote.Reason}
+		view.Memory = &MemoryView{State: run.memoryNote.State, Paused: run.paused, Error: run.memoryNote.Reason}
 	default:
-		view.Memory = &MemoryView{State: MemoryNone}
+		view.Memory = &MemoryView{State: MemoryNone, Paused: run.paused}
 	}
+}
+
+// pausedKeeper returns m.MemoryImages as a PausedKeeper when paused grace is
+// active (StopGrace > 0), wiring the eviction callback once.
+func (m *Manager) pausedKeeper() PausedKeeper {
+	if m.MemoryImages == nil {
+		return nil
+	}
+	pk, ok := m.MemoryImages.(PausedKeeper)
+	if !ok || pk.StopGrace() <= 0 {
+		return nil
+	}
+	m.pausedHookOnce.Do(func() {
+		pk.SetPausedEvictHook(func(runID string) {
+			m.closeEgress(runID)
+			m.mu.Lock()
+			if live, ok := m.runs[runID]; ok {
+				live.paused = false
+				live.pausedEvicted = true
+				live.pausedUsage = UsageSample{}
+			}
+			m.mu.Unlock()
+		})
+	})
+	return pk
+}
+
+// evictPaused kills and cleans up any paused VM held for id, closing its
+// egress proxy and clearing live.paused.
+func (m *Manager) evictPaused(ctx context.Context, id string) {
+	pk := m.pausedKeeper()
+	if pk == nil {
+		return
+	}
+	evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), memoryReleaseTimeout)
+	defer cancel()
+	if _, err := pk.EvictPaused(evictCtx, id); err != nil {
+		m.log.Warn("failed to evict paused VM", "id", id, "error", err)
+	}
+}
+
+// EvictPaused evicts any paused VMs whose grace has expired or when host
+// MemAvailable is below the shared floor. Called by Reap and available to tests.
+func (m *Manager) EvictPaused(ctx context.Context) []string {
+	pk := m.pausedKeeper()
+	if pk == nil {
+		return nil
+	}
+	return pk.EvictExpiredOrPressuredPaused(ctx)
+}
+
+func (m *Manager) evictAllPaused(ctx context.Context) {
+	pk := m.pausedKeeper()
+	if pk == nil {
+		return
+	}
+	pk.EvictAllPaused(ctx)
 }
 
 // captureWithMemory is capture (a fresh snapshot ref and the runtime's
 // Snapshot) for a driver that may also save the VM's memory beside the
-// disk snapshot. Room is made for the image first; an image that could
-// not be saved is no error: note says why, for the run to carry while
-// it is stopped. On an error the disk snapshot is the one that failed
-// and nothing of the image is left behind.
-func (m *Manager) captureWithMemory(ctx context.Context, current *Run) (ref string, image *MemoryImage, note *memoryNote, err error) {
+// disk snapshot, and optionally keep the VM paused in its stop grace period.
+// Room is made for the image first; an image that could not be saved is no
+// error: note says why, for the run to carry while it is stopped. On an error
+// the disk snapshot is the one that failed and nothing of the image is left behind.
+func (m *Manager) captureWithMemory(ctx context.Context, current *Run, allowPause bool) (ref string, image *MemoryImage, paused bool, note *memoryNote, err error) {
 	ref = m.newSnapshotRef()
 	keeper := m.MemoryImages
 	if keeper == nil {
-		return ref, nil, nil, m.runtime.Snapshot(ctx, current.ContainerID, current.CachePath, ref)
+		return ref, nil, false, nil, m.runtime.Snapshot(ctx, current.ContainerID, current.CachePath, ref)
 	}
 	if err := m.makeMemoryRoom(ctx, keeper.MemoryNeedsBytes(current.limits.MemoryMB)); err != nil {
 		// The driver asks the pool itself before it saves, and saves
@@ -251,11 +329,15 @@ func (m *Manager) captureWithMemory(ctx context.Context, current *Run) (ref stri
 		m.log.Error("the pool's space could not be read before a memory image was saved", "id", current.ID, "error", err)
 	}
 	var why string
-	image, why, err = keeper.SaveMemory(ctx, current.ID, current.ContainerID, ref)
+	if pk := m.pausedKeeper(); pk != nil && allowPause {
+		image, paused, why, err = pk.SaveMemoryAndPause(ctx, current.ID, current.ContainerID, ref)
+	} else {
+		image, why, err = keeper.SaveMemory(ctx, current.ID, current.ContainerID, ref)
+	}
 	if err == nil && image == nil && why != "" {
 		note = &memoryNote{State: MemoryFailed, Reason: why}
 	}
-	return ref, image, note, err
+	return ref, image, paused, note, err
 }
 
 // releaseMemory says the registry no longer names a stopped run's

@@ -84,7 +84,7 @@ func parseLinkStats(out []byte) (rx, tx int64, err error) {
 // clone holds of its own, beyond what it shares with the image it was
 // cloned from). A part that cannot be read is left out.
 func (d *Driver) SampleUsage(ctx context.Context, containerID string, withDisk bool) (run.UsageSample, error) {
-	current, err := d.instance(containerID)
+	current, err := d.instanceOrPaused(containerID)
 	if err != nil {
 		return run.UsageSample{}, err
 	}

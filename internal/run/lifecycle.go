@@ -132,14 +132,15 @@ func (m *Manager) beginStopped(id string) (*Run, func(), error) {
 // upload fails is still a stop, with its snapshot on this host; it says
 // so and is retried.
 func (m *Manager) Stop(ctx context.Context, id string) (*Run, error) {
-	return m.stopIf(ctx, id, nil, true)
+	return m.stopIf(ctx, id, nil, true, true)
 }
 
 // stopIf is Stop, gated on due when it is given (see destroyIf): due sees
 // the copy taken under the lock together with the capture admission.
 // publish uploads the stop before returning; without it the run is left
-// pending for the remote upkeep.
-func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, publish bool) (*Run, error) {
+// pending for the remote upkeep. allowPause permits keeping the VM paused
+// in --vm-stop-grace when enabled (false on daemon Shutdown).
+func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, publish, allowPause bool) (*Run, error) {
 	current, release, err := m.beginCapture(id)
 	if errors.Is(err, ErrStopped) {
 		return nil, fmt.Errorf("%w: run %s is already stopped", ErrStopped, id)
@@ -151,7 +152,10 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	if due != nil && !due(current) {
 		return nil, errNotDue
 	}
-	ref, image, memoryNote, err := m.captureWithMemory(ctx, current)
+	m.mu.Lock()
+	m.runs[id].pausedEvicted = false
+	m.mu.Unlock()
+	ref, image, paused, memoryNote, err := m.captureWithMemory(ctx, current, allowPause)
 	if err != nil {
 		return nil, err
 	}
@@ -167,21 +171,23 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	m.runs[id].accessClosing = true
 	m.mu.Unlock()
 	m.closeAccessRun(id, "stopped")
-	attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	err = m.runtime.Remove(attempt, current.ContainerID)
-	cancel()
-	if err != nil {
-		m.mu.Lock()
-		m.runs[id].accessClosing = false
-		m.mu.Unlock()
-		m.removeImage(ref)
-		// The image was saved beside a snapshot that is thrown away, of a
-		// VM that runs on: nobody's.
-		m.releaseMemory(image)
-		return nil, fmt.Errorf("stop run %s: container not removed, run left running: %w", id, err)
+	if !paused {
+		attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		err = m.runtime.Remove(attempt, current.ContainerID)
+		cancel()
+		if err != nil {
+			m.mu.Lock()
+			m.runs[id].accessClosing = false
+			m.mu.Unlock()
+			m.removeImage(ref)
+			// The image was saved beside a snapshot that is thrown away, of a
+			// VM that runs on: nobody's.
+			m.releaseMemory(image)
+			return nil, fmt.Errorf("stop run %s: container not removed, run left running: %w", id, err)
+		}
+		// Only now, with the container provably gone, give back what it held.
+		m.closeEgress(id)
 	}
-	// Only now, with the container provably gone, give back what it held.
-	m.closeEgress(id)
 	m.releaseWarm(current)
 
 	m.mu.Lock()
@@ -191,6 +197,18 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	live.State = StateStopped
 	live.accessClosing = false
 	live.ContainerID = ""
+	stillPaused := paused && !live.pausedEvicted
+	if stillPaused {
+		// Record the VM's cumulative counters folded into usageCarry so an
+		// in-place paused resume subtracts them rather than double-counting.
+		live.pausedUsage = UsageSample{
+			CPUUsec: addCounter(live.usageBase.CPUUsec, live.usageLive.CPUUsec),
+			RxBytes: addCounter(live.usageBase.RxBytes, live.usageLive.RxBytes),
+			TxBytes: addCounter(live.usageBase.TxBytes, live.usageLive.TxBytes),
+		}
+	} else {
+		live.pausedUsage = UsageSample{}
+	}
 	foldUsageLocked(live)
 	live.CacheDir = ""
 	live.CachePath = ""
@@ -210,6 +228,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	live.remoteWasDurable = false
 	// What the stop saved of the VM's memory, if anything (memory.go).
 	live.memory, live.memoryNote = image, memoryNote
+	live.paused = stillPaused
 	live.resumedFrom = ""
 	released := live.images
 	live.images = nil
@@ -571,39 +590,68 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 		}
 		return nil, err
 	}
-	// The snapshot is under SnapshotRepo, so a warm run takes the
-	// restore path in boot: empty volume, seeded from the image.
-	res, leftover, err := m.boot(ctx, bootRequest{
-		id:      id,
-		image:   current.snapshot,
-		env:     current.env,
-		network: current.Network,
-		extra:   current.egressAllow,
-		limits:  current.limits,
-		user:    current.User,
-		warm:    current.warmReq,
-		memory:  current.memory,
-	})
-	// The image was the record's while the run was stopped; a resume
-	// that tried it, whichever way it went, leaves it released (a VM
-	// restored from it keeps it until it is gone). A resume refused
-	// before it reached the image leaves the image for the next one.
-	if !errors.Is(err, ErrMemoryNotTried) {
-		m.memorySpent(id, current.memory, res.memoryNote)
+	// Resume ladder step 1: if the run's VM is still paused in --vm-stop-grace
+	// for this exact stop snapshot, resume it directly in place (keeping its
+	// slot, IP, MAC, and TCP connections). On any failure, fall cleanly through
+	// to step 2 (memory image restore) and step 3 (cold disk boot).
+	var (
+		res      bootResult
+		leftover string
+	)
+	resumedPaused := false
+	if pk := m.pausedKeeper(); pk != nil {
+		containerID, ok, pauseErr := pk.ResumePaused(ctx, id, current.snapshot)
+		if ok {
+			res = bootResult{containerID: containerID, user: current.User, resumedFrom: ResumedFromPaused}
+			resumedPaused = true
+			m.memorySpent(id, current.memory, "")
+		} else if pauseErr != nil {
+			if ctx.Err() != nil {
+				// Never fall through to boot while an in-flight eviction may
+				// still be tearing down this run's netns/proxy.
+				if m.OffHost != nil {
+					m.unclaimHeld(ctx, id)
+				}
+				return nil, pauseErr
+			}
+			m.log.Warn("paused VM resume failed; falling back to memory/disk resume", "id", id, "error", pauseErr)
+		}
 	}
-	if err != nil {
-		if leftover != "" {
-			// The container name derives from the run ID, so this one
-			// blocks the next resume until it is gone; the reaper and
-			// the next resume both retry the removal.
-			m.mu.Lock()
-			m.runs[id].leftover = leftover
-			m.mu.Unlock()
+	if !resumedPaused {
+		// The snapshot is under SnapshotRepo, so a warm run takes the
+		// restore path in boot: empty volume, seeded from the image.
+		res, leftover, err = m.boot(ctx, bootRequest{
+			id:      id,
+			image:   current.snapshot,
+			env:     current.env,
+			network: current.Network,
+			extra:   current.egressAllow,
+			limits:  current.limits,
+			user:    current.User,
+			warm:    current.warmReq,
+			memory:  current.memory,
+		})
+		// The image was the record's while the run was stopped; a resume
+		// that tried it, whichever way it went, leaves it released (a VM
+		// restored from it keeps it until it is gone). A resume refused
+		// before it reached the image leaves the image for the next one.
+		if !errors.Is(err, ErrMemoryNotTried) {
+			m.memorySpent(id, current.memory, res.memoryNote)
 		}
-		if m.OffHost != nil {
-			m.unclaimHeld(ctx, id)
+		if err != nil {
+			if leftover != "" {
+				// The container name derives from the run ID, so this one
+				// blocks the next resume until it is gone; the reaper and
+				// the next resume both retry the removal.
+				m.mu.Lock()
+				m.runs[id].leftover = leftover
+				m.mu.Unlock()
+			}
+			if m.OffHost != nil {
+				m.unclaimHeld(ctx, id)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 
 	if custody != nil && oldKID != "" && newKID != "" && oldKID != newKID {
@@ -626,6 +674,14 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 	// daemon that keeps images says it of every resume, and one that had
 	// no image for this run booted it from its disk like any other.
 	live.memory, live.memoryNote = nil, nil
+	live.paused = false
+	live.pausedEvicted = false
+	if resumedPaused {
+		live.usageBase = live.pausedUsage
+	} else {
+		live.usageBase = UsageSample{}
+	}
+	live.pausedUsage = UsageSample{}
 	live.resumedFrom = res.resumedFrom
 	if live.resumedFrom == "" && m.MemoryImages != nil {
 		live.resumedFrom = ResumedFromDisk
@@ -1214,6 +1270,7 @@ func (m *Manager) forkChild(ctx context.Context, id string, source *Run, image, 
 // that could never be deleted because its image was already gone would
 // be worse than a logged leak.
 func (m *Manager) destroyStopped(ctx context.Context, current *Run) error {
+	m.evictPaused(ctx, current.ID)
 	if err := m.clearLeftover(ctx, current); err != nil {
 		m.mu.Lock()
 		if live, ok := m.runs[current.ID]; ok {

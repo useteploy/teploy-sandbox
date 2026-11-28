@@ -326,7 +326,7 @@ func (d *Driver) RestoreFork(ctx context.Context, childID, parentID string, spec
 	if err != nil {
 		return "", "", "", err
 	}
-	admitted, err := d.admit(spec.Name)
+	admitted, err := d.admitFor(ctx, spec.Name, spec.MemoryMB)
 	if err != nil {
 		return "", "", "", err
 	}

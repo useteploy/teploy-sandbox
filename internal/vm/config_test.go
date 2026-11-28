@@ -442,3 +442,31 @@ func TestSubordinateIDsReadsBothFiles(t *testing.T) {
 		t.Fatal("unreadable files were taken for empty ones")
 	}
 }
+
+func TestPreflightStopGraceValidation(t *testing.T) {
+	t.Run("negative rejected", func(t *testing.T) {
+		c := goodConfig()
+		c.MemorySnapshots = true
+		c.StopGrace = -time.Second
+		err := preflight(context.Background(), c, newFakeZFS(), goodHost())
+		if err == nil || !strings.Contains(err.Error(), "--vm-stop-grace must not be negative") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("requires memory snapshots", func(t *testing.T) {
+		c := goodConfig()
+		c.StopGrace = 5 * time.Minute
+		err := preflight(context.Background(), c, newFakeZFS(), goodHost())
+		if err == nil || !strings.Contains(err.Error(), "--vm-stop-grace requires --vm-memory-snapshots") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("valid with memory snapshots", func(t *testing.T) {
+		c := goodConfig()
+		c.MemorySnapshots = true
+		c.StopGrace = 5 * time.Minute
+		if err := preflight(context.Background(), c, newFakeZFS(), goodHost()); err != nil {
+			t.Fatalf("got %v", err)
+		}
+	})
+}

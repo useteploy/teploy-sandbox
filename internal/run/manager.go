@@ -206,11 +206,15 @@ type Run struct {
 	// runningSince is when the current stretch began (zero while stopped).
 	runningFor   time.Duration
 	runningSince time.Time
-	// usageCarry is the run's usage outside its current container, and
-	// usageLive the latest sample of usageLiveFor, the current one
-	// (usage.go). Guarded by Manager.mu.
+	// usageCarry is the run's usage outside its current container,
+	// usageLive the latest delta of usageLiveFor, usageBase the VM's
+	// cumulative counters already folded into usageCarry when a paused VM
+	// was resumed in place, and pausedUsage the counters folded at a
+	// paused stop (usage.go). Guarded by Manager.mu.
 	usageCarry   usageTotals
 	usageLive    UsageSample
+	usageBase    UsageSample
+	pausedUsage  UsageSample
 	usageLiveFor string
 	// usageGen counts the run's containers (bumped at every stop): a
 	// sample started under one is dropped if it lands under the next,
@@ -238,11 +242,15 @@ type Run struct {
 
 	// memory is the run's memory image while it is stopped (memory.go):
 	// nil when none is kept, and memoryNote says why none is. resumedFrom
-	// is how the run came back from its last stop. All three guarded by
-	// Manager.mu, and replaced, never mutated.
-	memory      *MemoryImage
-	memoryNote  *memoryNote
-	resumedFrom string
+	// is how the run came back from its last stop. paused is true while a
+	// stopped VM is kept paused in its --vm-stop-grace window (never
+	// persisted); pausedEvicted records an eviction that raced with stopIf.
+	// All guarded by Manager.mu, and replaced, never mutated.
+	memory        *MemoryImage
+	memoryNote    *memoryNote
+	resumedFrom   string
+	paused        bool
+	pausedEvicted bool
 	// forkView is how this run was made, when it is a fork's child made
 	// by a driver that keeps memory images (fork_memory.go). Guarded by
 	// Manager.mu, set before the run is registered and never mutated.
@@ -403,7 +411,8 @@ type Manager struct {
 	// MemorySettle bounds how long a stop that dropped a memory image
 	// for room waits for the pool to show it when the pool's reading
 	// has not moved (memory.go); zero is DefaultMemorySettle.
-	MemorySettle time.Duration
+	MemorySettle   time.Duration
+	pausedHookOnce sync.Once
 
 	mu   sync.Mutex
 	runs map[string]*Run
@@ -1669,6 +1678,9 @@ func (m *Manager) Reap(ctx context.Context) int {
 			}
 		}
 	}
+	// Evict any paused VMs past --vm-stop-grace or under host MemAvailable
+	// pressure before pool-reserve memory image eviction.
+	m.EvictPaused(ctx)
 	// A pool below its reserve loses memory images, the oldest stop
 	// first: a cache, and the first thing to go. And the images that
 	// would not go are tried again.
@@ -1698,7 +1710,7 @@ func (m *Manager) Reap(ctx context.Context) int {
 func (m *Manager) reapStop(ctx context.Context, id string, now time.Time) bool {
 	due := func(live *Run) bool { return live.State == StateRunning && !live.ExpiresAt.After(now) }
 	m.cancelExecsForStop(ctx, id, due, "the run reached its deadline and is being stopped")
-	_, err := m.stopIf(ctx, id, due, false)
+	_, err := m.stopIf(ctx, id, due, false, true)
 	switch {
 	case errors.Is(err, errNotDue), errors.Is(err, ErrStopped):
 		// Stopped (and perhaps resumed) by a caller meanwhile.
@@ -1753,7 +1765,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 			// did not happen loses the run, an upload that did not is
 			// made up for at the next start.
 			m.cancelExecsForStop(ctx, run.ID, nil, "the daemon is shutting down and is stopping the run")
-			if _, err := m.stopIf(ctx, run.ID, nil, false); err != nil {
+			if _, err := m.stopIf(ctx, run.ID, nil, false, false); err != nil {
 				m.log.Error("shutdown stop failed; the run's state is lost with its container", "id", run.ID, "error", err)
 			}
 		}
@@ -1763,6 +1775,9 @@ func (m *Manager) Shutdown(ctx context.Context) {
 			_ = m.Destroy(ctx, run.ID)
 		}
 	}
+	// Evict all paused VMs cleanly before shutdown exits (their sealed memory
+	// images and disk snapshots remain on ZFS for fast resume after restart).
+	m.evictAllPaused(ctx)
 	m.persist()
 	if m.OffHost != nil {
 		// With what is left of the budget. A stop that is not durable

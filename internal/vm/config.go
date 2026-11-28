@@ -127,6 +127,10 @@ type Config struct {
 	// image is not saved into a pool below it, and images go from one
 	// (0 never).
 	PoolReserve int
+	// StopGrace keeps a stopped run's VM paused in place for up to this
+	// duration after saving its disk snapshot and memory image, while host
+	// MemAvailable stays above Warm.HeadroomMB (0 disables paused grace).
+	StopGrace time.Duration
 }
 
 // host is what Preflight asks of the machine; a struct of functions so the
@@ -651,6 +655,12 @@ func preflight(ctx context.Context, config Config, zfs ZFS, host host) error {
 		miss("%v", err)
 	}
 
+	if config.StopGrace < 0 {
+		miss("--vm-stop-grace must not be negative, got %s", config.StopGrace)
+	} else if config.StopGrace > 0 && !config.MemorySnapshots {
+		miss("--vm-stop-grace requires --vm-memory-snapshots")
+	}
+
 	if config.MemorySnapshots {
 		switch {
 		case config.ImageDataset == config.Pool || !strings.HasPrefix(config.ImageDataset, strings.TrimSuffix(config.Pool, "/")+"/"):
@@ -789,6 +799,10 @@ func New(ctx context.Context, config Config, log *slog.Logger) (*Driver, error) 
 		}
 		driver.images = images
 		driver.reservePercent = config.PoolReserve
+		if config.StopGrace > 0 {
+			driver.SetStopGrace(config.StopGrace)
+			log.Info("vm paused stop grace enabled", "grace", config.StopGrace.String(), "headroomMB", driver.stopHeadroomMB())
+		}
 	}
 	for _, warning := range sizingWarnings(config, realSizingHost()) {
 		log.Warn("host sizing: "+warning.text, warning.attrs...)

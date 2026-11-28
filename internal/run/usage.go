@@ -84,6 +84,24 @@ func addCounter(a, b *int64) *int64 {
 	return &sum
 }
 
+// subCounter subtracts a paused-resume baseline from a cumulative counter
+// sample so counters folded at stop are not counted twice when the same VM
+// resumes in place.
+func subCounter(sample, base *int64) *int64 {
+	if sample == nil {
+		return nil
+	}
+	v := *sample
+	if base != nil {
+		if v > *base {
+			v -= *base
+		} else {
+			v = 0
+		}
+	}
+	return &v
+}
+
 // maxCounter keeps a container's counter from going back: a read that
 // raced a reset, or a device recreated under the same name, never makes
 // the total shrink.
@@ -118,6 +136,7 @@ func foldUsageLocked(run *Run) {
 	run.usageCarry.RxBytes = addCounter(run.usageCarry.RxBytes, run.usageLive.RxBytes)
 	run.usageCarry.TxBytes = addCounter(run.usageCarry.TxBytes, run.usageLive.TxBytes)
 	run.usageLive = UsageSample{}
+	run.usageBase = UsageSample{}
 	run.usageLiveFor = ""
 	run.usageGen++
 }
@@ -207,9 +226,9 @@ func (m *Manager) sampleRun(ctx context.Context, id, containerID string, gen uin
 		current.usageLive = UsageSample{}
 		current.usageLiveFor = containerID
 	}
-	current.usageLive.CPUUsec = maxCounter(current.usageLive.CPUUsec, sample.CPUUsec)
-	current.usageLive.RxBytes = maxCounter(current.usageLive.RxBytes, sample.RxBytes)
-	current.usageLive.TxBytes = maxCounter(current.usageLive.TxBytes, sample.TxBytes)
+	current.usageLive.CPUUsec = maxCounter(current.usageLive.CPUUsec, subCounter(sample.CPUUsec, current.usageBase.CPUUsec))
+	current.usageLive.RxBytes = maxCounter(current.usageLive.RxBytes, subCounter(sample.RxBytes, current.usageBase.RxBytes))
+	current.usageLive.TxBytes = maxCounter(current.usageLive.TxBytes, subCounter(sample.TxBytes, current.usageBase.TxBytes))
 	if sample.DiskBytes != nil {
 		disk := *sample.DiskBytes
 		current.usageCarry.DiskBytes = &disk

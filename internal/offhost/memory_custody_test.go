@@ -604,3 +604,64 @@ func TestMemoryCustodyAdversarial14_RekeyAndCollectLeavesNothingUnderOldKey(t *t
 		t.Fatalf("FMK rotation dropped DiskSnapshot: got %q, want %q", afterRotMan.DiskSnapshot, diskID)
 	}
 }
+
+// A memory image is downloaded only as the stream its record pinned
+// (ExpectStreamSHA256): one under another stream's hash is refused before
+// a byte is written, in key custody and in the legacy format alike.
+func TestMemoryDownloadIsHeldToThePinnedStreamHash(t *testing.T) {
+	ctx := context.Background()
+	const (
+		runID  = "01JPN000000000000000000001"
+		diskID = "01jpndsk000000000000000001"
+		memID  = "01jpnmem000000000000000001"
+	)
+	payload := "pinned-memory-stream"
+	for name, custody := range map[string]bool{"key custody": true, "legacy": false} {
+		t.Run(name, func(t *testing.T) {
+			objs := offhosttest.NewMemory()
+			var (
+				store *Store
+				sent  string
+			)
+			if custody {
+				made, _, src := newCustodyMemoryStore(t, objs)
+				store = made
+				hold, err := src.Mint("acme", runID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer hold.Zero()
+				uploaded, err := store.UploadV2(ctx, Manifest{ID: memID, Purpose: PurposeMemory, Run: runID, Tenant: "acme", DiskSnapshot: diskID, GUID: "7"}, &hold, strings.NewReader(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sent = uploaded.StreamSHA256
+			} else {
+				store = NewStore(objs, "fleet", testKeyring(t, 1), quiet())
+				store.ChunkBytes = 4096
+				key, err := store.Keys().NewKey(runID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				uploaded, err := store.Upload(ctx, Manifest{ID: memID, Purpose: PurposeMemory, Run: runID, DiskSnapshot: diskID, GUID: "7"}, key, strings.NewReader(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sent = uploaded.StreamSHA256
+			}
+			svc := NewService(store, newPool(), Config{Daemon: "host-b"}, quiet())
+			request := run.DownloadMemoryRequest{ID: memID, Run: runID, DiskID: diskID, Tenant: "acme", ExpectStreamSHA256: strings.Repeat("ab", 32)}
+			if request.ExpectStreamSHA256 == sent {
+				t.Fatal("the pin is the stream's hash by coincidence")
+			}
+			var dst bytes.Buffer
+			if err := svc.DownloadMemory(ctx, request, &dst); !errors.Is(err, ErrCorrupt) || dst.Len() != 0 {
+				t.Fatalf("another stream's hash: %v, %d bytes written; want ErrCorrupt and none", err, dst.Len())
+			}
+			request.ExpectStreamSHA256 = sent
+			if err := svc.DownloadMemory(ctx, request, &dst); err != nil || dst.String() != payload {
+				t.Fatalf("the pinned stream: %v, %q", err, dst.String())
+			}
+		})
+	}
+}

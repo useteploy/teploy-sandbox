@@ -5,6 +5,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -480,4 +482,188 @@ func TestR1ARunComesBackToItsFirstHostFromTheSecondHostsMemory(t *testing.T) {
 		t.Fatalf("host-a still keeps its older image %s of a run that moved", older)
 	}
 	must(t, a.manager.Destroy(bg, created.ID))
+}
+
+// registryImageOf is a stopped run's memory image as the daemon's
+// registry keeps it (the wrapped key included, which the API never
+// shows), and the snapshot the run is stopped at, as the driver names it.
+func registryImageOf(t *testing.T, stateDir, id string) (run.MemoryImage, string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(stateDir, "runs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registry struct {
+		Runs []struct {
+			ID       string           `json:"id"`
+			Image    string           `json:"image"`
+			Snapshot string           `json:"snapshot"`
+			Memory   *run.MemoryImage `json:"memory"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(raw, &registry); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range registry.Runs {
+		if entry.ID == id && entry.Memory != nil && entry.Memory.ID != "" {
+			if entry.Snapshot == "" {
+				entry.Snapshot = entry.Image
+			}
+			if entry.Snapshot == "" {
+				t.Fatalf("run %s is stopped at no snapshot in the registry", id)
+			}
+			return *entry.Memory, entry.Snapshot
+		}
+	}
+	t.Fatalf("run %s names no memory image in the registry", id)
+	return run.MemoryImage{}, ""
+}
+
+// ImportMemory refuses an image that is not the run's before it asks the
+// pool for anything (another host class, another size, or one paired
+// with another disk snapshot), and imports the run's own: what leaves
+// a host is what can be built again from it.
+func TestR1AnImportIsRefusedBeforeThePoolIsAsked(t *testing.T) {
+	a := newHost(t, offhosttest.NewMemory(), "host-a", nil)
+	keepMemory(t, a)
+
+	created := a.startRun(t, []byte("r1-import-refused"))
+	a.stop(t, created.ID)
+	record, snapshot := registryImageOf(t, a.stateDir, created.ID)
+	var stream bytes.Buffer
+	if err := a.driver.ExportMemory(bg, created.ID, &record, &stream); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	full := stream.Bytes()
+	meta, _, err := readMemoryStreamHeader(bytes.NewReader(full))
+	must(t, err)
+	if meta.ImageID != record.ID || meta.Disk != record.Disk || meta.CPUs != record.CPUs || meta.MemoryMB != record.MemoryMB || meta.Class != record.Class {
+		t.Fatalf("the stream's header is not the image's: %+v, image %+v", meta, record)
+	}
+	before := a.imageIDs()
+	// The stream with its header changed and its body as it was.
+	rehead := func(change func(*MemoryStreamMeta)) []byte {
+		meta, rest, err := readMemoryStreamHeader(bytes.NewReader(full))
+		must(t, err)
+		body, err := io.ReadAll(rest)
+		must(t, err)
+		change(&meta)
+		metaBytes, err := json.Marshal(meta)
+		must(t, err)
+		var out bytes.Buffer
+		out.Write(memoryStreamMagic[:])
+		_ = binary.Write(&out, binary.BigEndian, uint32(len(metaBytes)))
+		out.Write(metaBytes)
+		out.Write(body)
+		return out.Bytes()
+	}
+	for name, tc := range map[string]struct {
+		change func(*MemoryStreamMeta)
+		want   string
+	}{
+		"another host class": {func(m *MemoryStreamMeta) { m.Class = "another-class" }, "another host class"},
+		"another size":       {func(m *MemoryStreamMeta) { m.MemoryMB++ }, "memory image is for"},
+		"another cpu count":  {func(m *MemoryStreamMeta) { m.CPUs++ }, "memory image is for"},
+		"another disk":       {func(m *MemoryStreamMeta) { m.Disk = "another-disk" }, "pairs with disk guid"},
+	} {
+		_, err := a.driver.ImportMemory(bg, created.ID, snapshot, record.MemoryMB, record.CPUs, bytes.NewReader(rehead(tc.change)))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: import returned %v, want an error saying %q", name, err, tc.want)
+		}
+		if ids := a.imageIDs(); !slices.Equal(ids, before) {
+			t.Errorf("%s: the pool was asked for an image: %v, want %v", name, ids, before)
+		}
+	}
+
+	imported, err := a.driver.ImportMemory(bg, created.ID, snapshot, record.MemoryMB, record.CPUs, bytes.NewReader(full))
+	must(t, err)
+	if imported.ID == record.ID || imported.Disk != record.Disk || imported.Class != record.Class || imported.Key == "" {
+		t.Fatalf("the imported image is not this host's own of the same memory: %+v", imported)
+	}
+	if mode := imageModes(t, a, imported.ID).dir; mode != 0o755 {
+		t.Fatalf("the imported image's directory has mode %04o, want 0755", mode)
+	}
+	if err := a.driver.ReleaseMemory(bg, imported); err != nil {
+		t.Fatalf("release the imported image: %v", err)
+	}
+	if ids := a.imageIDs(); !slices.Equal(ids, before) {
+		t.Fatalf("images after the import was released: %v, want %v", ids, before)
+	}
+	must(t, a.manager.Destroy(bg, created.ID))
+}
+
+// A record is believed about memory only as its sealed payload agrees.
+// Its public section names a memory image so that collection needs no
+// tenant key; what a resume is to fetch is the sealed payload's. A
+// record whose public section names an image its sealed payload does
+// not, or names another, is taken as naming none: nothing of the memory
+// is fetched, and the run boots from its disk.
+func TestR1ARecordIsBelievedAboutMemoryAsItsSealedPayloadAgrees(t *testing.T) {
+	for name, disagree := range map[string]func(sealed map[string]any){
+		"the sealed payload names none": func(sealed map[string]any) { delete(sealed, "remoteMemory") },
+		"the sealed payload names another": func(sealed map[string]any) {
+			// Another image's ID, of the shape a memory image's has.
+			sealed["remoteMemory"].(map[string]any)["id"] = "01j" + strings.Repeat("z", 21) + "01"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bucket := offhosttest.NewMemory()
+			a := newHost(t, bucket, "host-a", nil)
+			var memID atomic.Value
+			memID.Store("")
+			var memGets atomic.Int32
+			watched := &getCountingObjects{Objects: bucket, onGet: func(key string) {
+				if id, _ := memID.Load().(string); id != "" && strings.Contains(key, "/snap/"+id+"/") {
+					memGets.Add(1)
+				}
+			}}
+			b := newHostObjs(t, bucket, watched, "host-b", nil, nil)
+			keepMemory(t, a)
+			keepMemory(t, b)
+
+			created := a.startRun(t, []byte("r1-record-disagrees"))
+			a.stop(t, created.ID)
+			stopped := a.get(t, created.ID)
+			if stopped.Remote == nil || stopped.Remote.MemorySnapshot == "" {
+				t.Fatalf("the stop uploaded no memory image: %+v", stopped.Remote)
+			}
+			memID.Store(stopped.Remote.MemorySnapshot)
+
+			// The same stop, written again by host-a with the two sections made to disagree.
+			latest, err := a.service.Latest(bg, created.ID)
+			must(t, err)
+			var sealed map[string]any
+			must(t, json.Unmarshal(latest.Payload, &sealed))
+			if _, named := sealed["remoteMemory"]; !named {
+				t.Fatalf("the sealed payload names no memory image:\n%s", latest.Payload)
+			}
+			disagree(sealed)
+			payload, err := json.Marshal(sealed)
+			must(t, err)
+			_, err = a.service.Advance(bg, run.RemoteRecord{
+				Run: created.ID, Generation: latest.Generation + 1, State: latest.State,
+				Snapshot: latest.Snapshot, MemorySnapshot: latest.MemorySnapshot,
+				Payload: payload, Key: latest.Key, Tenant: latest.Tenant,
+			})
+			must(t, err)
+
+			b.sync(t)
+			adopted := b.get(t, created.ID)
+			if adopted.Remote == nil || adopted.Remote.Generation != latest.Generation+1 || adopted.Remote.MemorySnapshot != "" {
+				t.Fatalf("host-b's view of the record: %+v; a record whose sections disagree was taken to name a memory image", adopted.Remote)
+			}
+			resumed, err := b.manager.Resume(bg, created.ID, 0)
+			must(t, err)
+			if resumed.ResumedFrom != run.ResumedFromDisk {
+				t.Fatalf("host-b resumed from %q, want %q", resumed.ResumedFrom, run.ResumedFromDisk)
+			}
+			if got := b.read(t, created.ID); !bytes.Equal(got, []byte("r1-record-disagrees")) {
+				t.Fatalf("host-b's bytes: %q", got)
+			}
+			if n := memGets.Load(); n != 0 {
+				t.Fatalf("host-b fetched %d objects of a memory image a record's public section alone named", n)
+			}
+			must(t, b.manager.Destroy(bg, created.ID))
+		})
+	}
 }

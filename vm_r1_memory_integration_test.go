@@ -269,11 +269,11 @@ func TestVMOffHostMemory(t *testing.T) {
 
 	// --- the second daemon saves that VM, restored from an imported
 	// image, with its memory again.
+	reseedsBefore = forkReseeds(t, asMemoryRig(b), id)
 	own := b.stopDurable(t, id)
 	if own.Remote == nil || own.Remote.MemorySnapshot == "" || own.Remote.MemorySnapshot == memory {
 		t.Fatalf("the second daemon's own stop uploaded no image of its own: %+v", own.Remote)
 	}
-	reseedsBefore = forkReseeds(t, asMemoryRig(b), id)
 	resumed, err = b.manager.Resume(ctx, id, 0)
 	if err != nil {
 		t.Fatalf("resume from the second daemon's own image: %v\n%s", err, b.logs.String())

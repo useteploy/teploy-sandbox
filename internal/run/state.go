@@ -84,7 +84,11 @@ type stateRun struct {
 	WarmState   *WarmState        `json:"warmState,omitempty"`
 	Snapshot    string            `json:"snapshot,omitempty"`
 	Images      []string          `json:"images,omitempty"`
-	RunningMs   int64             `json:"runningMs,omitempty"`
+	Checkpoints []string          `json:"checkpoints,omitempty"`
+	// CheckpointSec is the run's periodic disk checkpoint cadence in seconds
+	// (0 = disabled or daemon default). Additive.
+	CheckpointSec int   `json:"checkpointSec,omitempty"`
+	RunningMs     int64 `json:"runningMs,omitempty"`
 	// Usage is the run's sampled usage totals (usage.go). Additive.
 	Usage    *usageTotals `json:"usage,omitempty"`
 	LeaseGen uint64       `json:"leaseGen,omitempty"`
@@ -303,12 +307,18 @@ func decodeState(data []byte, owns func(ref string) bool) (stopped []*Run, orpha
 				return fail(fmt.Errorf("run %s holds %q, which is not a sandbox snapshot ref of this daemon's driver", rec.ID, ref))
 			}
 		}
+		for _, ref := range rec.Checkpoints {
+			if !owns(ref) {
+				return fail(fmt.Errorf("run %s holds checkpoint %q, which is not a sandbox snapshot ref of this daemon's driver", rec.ID, ref))
+			}
+		}
 		if rec.Base != "" && !owns(rec.Base) {
 			return fail(fmt.Errorf("run %s builds on %q, which is not a sandbox snapshot ref of this daemon's driver", rec.ID, rec.Base))
 		}
 		switch rec.State {
 		case StateRunning:
 			orphaned = append(orphaned, rec.Images...)
+			orphaned = append(orphaned, rec.Checkpoints...)
 			if rec.Base != "" {
 				orphaned = append(orphaned, rec.Base)
 			}
@@ -372,45 +382,46 @@ func (rec stateRun) stoppedRun(owns func(ref string) bool) (*Run, error) {
 		return nil, fmt.Errorf("remoteBases: %w", err)
 	}
 	return &Run{
-		ID:               rec.ID,
-		Image:            rec.Image,
-		Network:          rec.Network,
-		User:             rec.User,
-		Warm:             rec.WarmState,
-		CreatedAt:        rec.CreatedAt,
-		ExpiresAt:        rec.ExpiresAt,
-		State:            StateStopped,
-		Labels:           rec.Labels,
-		OnExpire:         rec.OnExpire,
-		StoppedAt:        rec.StoppedAt,
-		RetainUntil:      rec.RetainUntil,
-		ForkedFrom:       rec.ForkedFrom,
-		leaseGen:         rec.LeaseGen,
-		env:              rec.Env,
-		egressAllow:      rec.EgressAllow,
-		limits:           *rec.Limits,
-		warmReq:          rec.Warm,
-		snapshot:         rec.Snapshot,
-		runningFor:       time.Duration(rec.RunningMs) * time.Millisecond,
-		usageCarry:       usageOf(rec.Usage),
-		Remote:           rec.Remote,
-		base:             rec.Base,
-		remoteGen:        rec.RemoteGen,
-		remoteHeld:       rec.RemoteHeld,
-		remoteKey:        rec.RemoteKey,
-		tenant:           rec.Tenant,
-		remoteKID:        rec.RemoteKID,
-		remoteLegacy:     rec.RemoteLegacy,
-		remoteWasDurable: rec.RemoteWasDurable,
-		remotePinKID:     rec.RemotePinKID,
-		remotePinSHA256:  rec.RemotePinSHA256,
-		remoteBases:      cloneBases(rec.RemoteBases),
-		accessEpoch:      rec.AccessEpoch,
-		accessPorts:      rec.AccessPorts,
-		accessMoved:      rec.AccessMoved,
-		accessDirty:      rec.AccessDirty,
-		accessBytes:      bytesMoved,
-		memory:           memory,
+		ID:                 rec.ID,
+		Image:              rec.Image,
+		Network:            rec.Network,
+		User:               rec.User,
+		Warm:               rec.WarmState,
+		CreatedAt:          rec.CreatedAt,
+		ExpiresAt:          rec.ExpiresAt,
+		State:              StateStopped,
+		Labels:             rec.Labels,
+		OnExpire:           rec.OnExpire,
+		StoppedAt:          rec.StoppedAt,
+		RetainUntil:        rec.RetainUntil,
+		ForkedFrom:         rec.ForkedFrom,
+		leaseGen:           rec.LeaseGen,
+		env:                rec.Env,
+		egressAllow:        rec.EgressAllow,
+		limits:             *rec.Limits,
+		warmReq:            rec.Warm,
+		snapshot:           rec.Snapshot,
+		checkpointInterval: time.Duration(max(rec.CheckpointSec, 0)) * time.Second,
+		runningFor:         time.Duration(rec.RunningMs) * time.Millisecond,
+		usageCarry:         usageOf(rec.Usage),
+		Remote:             rec.Remote,
+		base:               rec.Base,
+		remoteGen:          rec.RemoteGen,
+		remoteHeld:         rec.RemoteHeld,
+		remoteKey:          rec.RemoteKey,
+		tenant:             rec.Tenant,
+		remoteKID:          rec.RemoteKID,
+		remoteLegacy:       rec.RemoteLegacy,
+		remoteWasDurable:   rec.RemoteWasDurable,
+		remotePinKID:       rec.RemotePinKID,
+		remotePinSHA256:    rec.RemotePinSHA256,
+		remoteBases:        cloneBases(rec.RemoteBases),
+		accessEpoch:        rec.AccessEpoch,
+		accessPorts:        rec.AccessPorts,
+		accessMoved:        rec.AccessMoved,
+		accessDirty:        rec.AccessDirty,
+		accessBytes:        bytesMoved,
+		memory:             memory,
 
 		firstRecordTried: rec.FirstRecordTried,
 	}, nil
@@ -448,6 +459,7 @@ func stoppedStateRun(run *Run) stateRun {
 		Warm:             run.warmReq,
 		WarmState:        run.Warm,
 		Snapshot:         run.snapshot,
+		CheckpointSec:    int(run.checkpointInterval / time.Second),
 		RunningMs:        int64(run.runningFor / time.Millisecond),
 		Usage:            usage,
 		LeaseGen:         run.leaseGen,
@@ -508,8 +520,8 @@ func (m *Manager) writeState() error {
 		switch {
 		case run.State == StateStopped:
 			file.Runs = append(file.Runs, stoppedStateRun(run))
-		case len(run.images) > 0 || run.base != "":
-			file.Runs = append(file.Runs, stateRun{ID: run.ID, State: StateRunning, Images: run.images, Base: run.base})
+		case len(run.images) > 0 || run.base != "" || len(run.checkpoints) > 0:
+			file.Runs = append(file.Runs, stateRun{ID: run.ID, State: StateRunning, Images: run.images, Checkpoints: run.checkpoints, Base: run.base})
 		}
 	}
 	if len(m.tombstones) > 0 {

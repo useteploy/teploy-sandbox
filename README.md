@@ -526,6 +526,30 @@ the handshake). Each child answers with
   keep the parent's proxy settings, which the child's own proxy does
   not answer (as after a resume from memory; see AUDIT_OPEN.md).
 
+### Periodic disk checkpoints (off by default)
+
+`--checkpoint-interval` (`SBX_CHECKPOINT_INTERVAL`; default `0`, off;
+minimum `60s`, `--driver vm` only) periodically captures
+crash-consistent disk snapshots of running VMs (guest `sync`,
+`vm.pause`, ZFS snapshot, `vm.resume`) without stopping the VM and
+without requiring the run to be idle. Per-run creates and forks may
+override the cadence via `checkpointSec` (minimum `60`, at most
+`--checkpoint-interval`).
+
+Ticks where the volume has zero bytes written since the previous durable
+checkpoint or base (`written == 0`) are skipped without pausing or
+uploading; if a prior upload failed while the disk stayed unchanged, the
+existing local checkpoint is retried without pausing again. Locally each
+running run keeps at most its last two checkpoint snapshots. With remote
+storage configured, each checkpoint is uploaded incrementally against
+the previous durable upload and advances the run's remote record one
+generation (`state: "running"`, `snapshot: <checkpoint>`) so a takeover
+(`POST /v1/runs/{id}/resume {takeover: true}`) after host loss restores
+the newest durable checkpoint or stop, whichever is newer. The latest
+checkpoint is reported on the run in `remote.lastCheckpoint`
+(`{at, snapshot, pauseMs, storedBytes?, incremental?}`). Applications
+with their own WAL recover as they would after a power cut.
+
 ### Host sizing
 
 Three limits on the host are shared by every VM and are the operator's

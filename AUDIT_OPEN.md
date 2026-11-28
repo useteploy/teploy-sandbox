@@ -5411,3 +5411,23 @@ no condemned copy.
   recorded: it is never built on (uploads from it go against the base
   image, restores onto it are refused) until it is uploaded or restored
   again.
+
+## 2026-11-28 — M2 paused stop grace and W4/C1 periodic disk checkpoints
+
+- **M2 paused stop grace (`--vm-stop-grace`, PR #28):** keeps a stopped
+  VM paused in place after saving and sealing its disk snapshot and
+  memory image, evicts LRU under `MemAvailable` headroom / `--vm-max-runs`
+  / grace expiry / destroy / supersede / `evictHeld` / shutdown, and
+  falls back to `"memory"` or `"disk"`. Verified with `-race` unit/fake
+  suites (`TestPausedGrace*`); **not run live** on bare metal yet.
+- **W4/C1 periodic disk checkpoints (`--checkpoint-interval`, `checkpointSec`):**
+  periodic crash-consistent disk snapshots with the idle rule lifted via
+  per-run capture serialization (`capturing`) and record-advance
+  serialization (`checkpointAdvancing`), ZFS `written` / `written@<snap>`
+  zero-write skip with unchanged-disk upload retry, local 2-checkpoint
+  retention + crash cleanup, off-host incremental upload + `RecordRunning`
+  custody-pinned takeover, and `remote.lastCheckpoint` reporting.
+  Verified with `-race` unit/fake multi-host and pushed-custody suites
+  (`TestCheckpoint*`) plus a `vmintegration` test
+  (`vm_checkpoint_integration_test.go`); **not run live** on bare metal
+  or real S3 yet.

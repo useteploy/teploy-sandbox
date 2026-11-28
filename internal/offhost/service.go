@@ -339,7 +339,8 @@ func (s *Service) upload(ctx context.Context, req run.UploadRequest, id string, 
 			// The key to go on with is the run's current hold key, which
 			// the caller named — not an older one a standing manifest may
 			// still be under.
-			return run.UploadResult{ID: id, Key: s.goOnWith(req.Key, existing), Already: true, Incremental: existing.Parent != "" && !IsBaseID(existing.Parent)}, false, nil
+			return run.UploadResult{ID: id, Key: s.goOnWith(req.Key, existing), Already: true, Incremental: existing.Parent != "" && !IsBaseID(existing.Parent),
+				KID: existing.KID, StreamSHA256: existing.StreamSHA256}, false, nil
 		}
 		if !errors.Is(verifyErr, ErrIncomplete) {
 			return run.UploadResult{}, false, verifyErr
@@ -444,7 +445,8 @@ func (s *Service) upload(ctx context.Context, req run.UploadRequest, id string, 
 			if err := s.standing(ctx, id, tenant, req.Run, uploaded); err != nil {
 				return run.UploadResult{}, false, err
 			}
-			return run.UploadResult{ID: id, Key: s.goOnWith(req.Key, uploaded), Already: true, Incremental: uploaded.Parent != "" && !IsBaseID(uploaded.Parent)}, false, nil
+			return run.UploadResult{ID: id, Key: s.goOnWith(req.Key, uploaded), Already: true, Incremental: uploaded.Parent != "" && !IsBaseID(uploaded.Parent),
+				KID: uploaded.KID, StreamSHA256: uploaded.StreamSHA256}, false, nil
 		}
 		// This host produced this stream: its copy carries the hash from
 		// now on, and the next upload may be sent against it.
@@ -465,7 +467,7 @@ func (s *Service) upload(ctx context.Context, req run.UploadRequest, id string, 
 		return run.UploadResult{}, false, err
 	}
 	return run.UploadResult{ID: id, Key: wrapped, StoredBytes: uploaded.StoredBytes, StreamBytes: uploaded.StreamBytes,
-		Incremental: incremental}, false, nil
+		Incremental: incremental, KID: uploaded.KID, StreamSHA256: uploaded.StreamSHA256}, false, nil
 }
 
 // goOnWith is the hold key to report for a snapshot that stood already

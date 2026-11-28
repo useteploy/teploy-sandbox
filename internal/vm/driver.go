@@ -199,10 +199,11 @@ type instance struct {
 }
 
 var (
-	_ run.Runtime        = (*Driver)(nil)
-	_ run.SnapshotNamer  = (*Driver)(nil)
-	_ run.CreateAdmitter = (*Driver)(nil)
-	_ run.DiskReporter   = (*Driver)(nil)
+	_ run.Runtime          = (*Driver)(nil)
+	_ run.SnapshotNamer    = (*Driver)(nil)
+	_ run.CreateAdmitter   = (*Driver)(nil)
+	_ run.DiskReporter     = (*Driver)(nil)
+	_ run.DiskCheckpointer = (*Driver)(nil)
 )
 
 // NewDriver assembles a driver from its parts.
@@ -992,15 +993,32 @@ func (d *Driver) Snapshot(ctx context.Context, containerID, volumePath, imageRef
 	if volumePath != "" {
 		return unsupported("has no warm volumes to capture")
 	}
+	_, err := d.CheckpointSnapshot(ctx, containerID, imageRef)
+	return err
+}
+
+// DiskWrittenSince implements run.DiskCheckpointer: bytes written to the run's
+// ZFS volume since snapshotRef (or since its origin when snapshotRef is "").
+func (d *Driver) DiskWrittenSince(ctx context.Context, containerID, snapshotRef string) (int64, error) {
+	if _, err := d.instance(containerID); err != nil {
+		return 0, err
+	}
+	return d.volumes.WrittenSince(ctx, containerID, snapshotRef)
+}
+
+// CheckpointSnapshot implements run.DiskCheckpointer: flushes the guest, pauses
+// the VM, captures its ZFS disk snapshot into imageRef, and resumes the VM,
+// returning the measured pause duration.
+func (d *Driver) CheckpointSnapshot(ctx context.Context, containerID, imageRef string) (time.Duration, error) {
 	d.mu.Lock()
 	current, ok := d.machines[containerID]
 	d.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("no vm for %s", containerID)
+		return 0, fmt.Errorf("no vm for %s", containerID)
 	}
 	select {
 	case <-current.machine.Exited():
-		return d.volumes.Capture(ctx, containerID, imageRef, func() (func() error, error) {
+		return 0, d.volumes.Capture(ctx, containerID, imageRef, func() (func() error, error) {
 			return func() error { return nil }, nil
 		})
 	default:
@@ -1009,21 +1027,30 @@ func (d *Driver) Snapshot(ctx context.Context, containerID, volumePath, imageRef
 	err := current.machine.Agent().Sync(syncCtx)
 	cancel()
 	if err != nil {
-		return fmt.Errorf("flush guest filesystems: %w", err)
+		return 0, fmt.Errorf("flush guest filesystems: %w", err)
 	}
+	var (
+		pausedAt time.Time
+		pauseDur time.Duration
+	)
 	resume := func() error {
 		// Detached from the request: a paused VM that is never resumed
 		// is a hung run, whatever happened to the caller.
 		resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pauseTimeout)
 		defer cancel()
-		if err := current.machine.Resume(resumeCtx); err != nil {
+		err := current.machine.Resume(resumeCtx)
+		if !pausedAt.IsZero() {
+			pauseDur = time.Since(pausedAt)
+		}
+		if err != nil {
 			return fmt.Errorf("resume vm after snapshot: %w", err)
 		}
 		return nil
 	}
-	return d.volumes.Capture(ctx, containerID, imageRef, func() (func() error, error) {
+	err = d.volumes.Capture(ctx, containerID, imageRef, func() (func() error, error) {
 		pauseCtx, cancel := context.WithTimeout(ctx, pauseTimeout)
 		defer cancel()
+		pausedAt = time.Now()
 		if err := current.machine.Pause(pauseCtx); err != nil {
 			// A pause that reports failure may still have happened: the
 			// request can end, or time out, after the hypervisor acted on
@@ -1034,6 +1061,7 @@ func (d *Driver) Snapshot(ctx context.Context, containerID, volumePath, imageRef
 		}
 		return resume, nil
 	})
+	return pauseDur, err
 }
 
 // SeedVolume belongs to warm volumes, which this driver does not have.

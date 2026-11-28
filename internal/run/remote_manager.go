@@ -135,6 +135,7 @@ func (m *Manager) remotePayloadLocked(current *Run) []byte {
 	// host and travels as the record's snapshot, and the rest describes
 	// this daemon's copy.
 	record.Snapshot, record.Base, record.Remote = "", "", nil
+	record.Checkpoints = nil
 	record.RemoteGen, record.RemoteHeld, record.RemoteKey = 0, false, ""
 	record.RemoteKID, record.RemoteLegacy, record.RemoteWasDurable, record.RemoteBases = "", false, false, nil
 	// Whether the run moved is this daemon's to know; wherever the record
@@ -1796,7 +1797,7 @@ func (m *Manager) remoteGone(ctx context.Context, gone *Run) {
 // record in remote storage is being destroyed here. False when the run
 // has no record this daemon could change.
 func (m *Manager) noteRemoteGone(gone *Run) bool {
-	if m.OffHost == nil || gone.remoteGen == 0 || (gone.Remote != nil && gone.Remote.State == RemoteSuperseded) {
+	if m.OffHost == nil || (gone.remoteGen == 0 && !gone.firstRecordTried) || (gone.Remote != nil && gone.Remote.State == RemoteSuperseded) {
 		return false
 	}
 	m.mu.Lock()
@@ -1833,9 +1834,23 @@ func (m *Manager) flushTombstones(ctx context.Context) {
 			continue
 		}
 		if err != nil {
-			// The run moved on without us (taken over, or already
-			// destroyed): it is no longer ours to destroy.
-			m.log.Info("destroyed run had already changed in remote storage", "id", id, "detail", err.Error())
+			// Check whether the conflict was our own newer record (e.g. a
+			// checkpoint whose answer was lost before Destroy) vs another
+			// daemon moving the run on.
+			latest, latestErr := m.remoteLatest(ctx, id)
+			if latestErr == nil && latest.Mine && latest.State != RecordDestroyed && latest.Generation >= generation {
+				if _, retryErr := m.OffHost.Advance(ctx, RemoteRecord{Run: id, Generation: latest.Generation + 1, State: RecordDestroyed, Tenant: tenants[id]}); retryErr != nil && !errors.Is(retryErr, ErrRemoteConflict) {
+					m.log.Error("remote record of a destroyed run not written after own generation advance; retrying", "id", id, "generation", latest.Generation+1, "error", retryErr)
+					continue
+				}
+			} else if latestErr != nil && !errors.Is(latestErr, ErrNotFound) {
+				m.log.Error("cannot confirm conflict on destroyed run; retrying", "id", id, "error", latestErr)
+				continue
+			} else {
+				// The run moved on without us (taken over, or already
+				// destroyed): it is no longer ours to destroy.
+				m.log.Info("destroyed run had already changed in remote storage", "id", id, "detail", err.Error())
+			}
 		}
 		m.mu.Lock()
 		delete(m.tombstones, id)
@@ -2493,7 +2508,7 @@ func (m *Manager) admitPortable(ctx context.Context, ref string) error {
 	m.mu.Lock()
 	owner := ""
 	for id, current := range m.runs {
-		if current.snapshot == ref || current.base == ref {
+		if current.snapshot == ref || current.base == ref || slices.Contains(current.checkpoints, ref) {
 			owner = id
 		}
 	}

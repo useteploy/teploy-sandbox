@@ -841,9 +841,17 @@ func (m *Manager) rotateRunningRunKey(ctx context.Context, id string, current Ru
 	if current.Remote != nil && current.Remote.State == RemoteSuperseded {
 		return nil, fmt.Errorf("%w: run %s was superseded by another daemon", ErrRemoteConflict, id)
 	}
-	// Refuse rotation while a caller snapshot of this run is actively uploading
-	// so no in-flight upload can land a manifest under oldKID after rotation (S8).
+	// Refuse rotation while a caller snapshot or periodic checkpoint of this
+	// run is actively uploading/advancing so no in-flight upload can land a
+	// manifest under oldKID after rotation commits (S8).
+	if err := m.waitCheckpointAdvance(ctx, id); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
+	if live, ok := m.runs[id]; ok && (live.checkpointUploading || live.checkpointAdvancing) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: a periodic checkpoint upload for run %s is in flight; retry shortly", ErrBusy, id)
+	}
 	for _, note := range m.snapshotNotes {
 		if note.Run == id && note.State == noteUploading {
 			m.mu.Unlock()

@@ -141,7 +141,7 @@ func (m *Manager) Stop(ctx context.Context, id string) (*Run, error) {
 // pending for the remote upkeep. allowPause permits keeping the VM paused
 // in --vm-stop-grace when enabled (false on daemon Shutdown).
 func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, publish, allowPause bool) (*Run, error) {
-	current, release, err := m.beginCapture(id)
+	current, release, err := m.beginCaptureCtx(ctx, id)
 	if errors.Is(err, ErrStopped) {
 		return nil, fmt.Errorf("%w: run %s is already stopped", ErrStopped, id)
 	}
@@ -230,8 +230,11 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	live.memory, live.memoryNote = image, memoryNote
 	live.paused = stillPaused
 	live.resumedFrom = ""
-	released := live.images
+	live.lastCheckpoint = nil
+	live.nextCheckpointAt = time.Time{}
+	released := append(slices.Clone(live.images), live.checkpoints...)
 	live.images = nil
+	live.checkpoints = nil
 	if m.OffHost != nil {
 		// The previous upload stays (as the run's base) until this stop
 		// is durable: the upload is sent against it.
@@ -686,6 +689,15 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 	if live.resumedFrom == "" && m.MemoryImages != nil {
 		live.resumedFrom = ResumedFromDisk
 	}
+	if cpInterval, err := m.resolveCheckpointInterval(0, live.checkpointInterval); err == nil {
+		live.checkpointInterval = cpInterval
+		if cpInterval > 0 {
+			live.nextCheckpointAt = now.Add(cpInterval)
+		} else {
+			live.nextCheckpointAt = time.Time{}
+		}
+	}
+	live.lastCheckpoint = nil
 	// The new container was created from the stop snapshot, so the ref
 	// moves from "this run's filesystem" to "an image this run holds".
 	live.snapshot = ""
@@ -742,6 +754,10 @@ type ForkRequest struct {
 	TTLSec   int               `json:"ttlSec,omitempty"`
 	Labels   map[string]string `json:"labels,omitempty"`
 	OnExpire string            `json:"onExpire,omitempty"`
+	// CheckpointSec optionally overrides the source's periodic disk checkpoint
+	// cadence for forked children (minimum 60, at most --checkpoint-interval;
+	// 0 inherits from the source or daemon).
+	CheckpointSec int `json:"checkpointSec,omitempty"`
 	// Count is how many children the fork makes, 1 (absent) to
 	// MaxForkCount, from one capture of the source. Force lets a fork of
 	// a running source go on while recoverable execs are in flight in it
@@ -847,6 +863,11 @@ func (m *Manager) ForkMany(ctx context.Context, id string, req ForkRequest) ([]*
 	if err := validateExpect(req.Expect, true, false); err != nil {
 		return nil, err
 	}
+	if req.CheckpointSec != 0 {
+		if _, err := m.resolveCheckpointInterval(req.CheckpointSec, 0); err != nil {
+			return nil, err
+		}
+	}
 
 	// Resolve and reserve requested child IDs (and in pushed mode, child hold keys).
 	var childIDs []string
@@ -947,7 +968,7 @@ func (m *Manager) ForkMany(ctx context.Context, id string, req ForkRequest) ([]*
 	// memory images; the memory the fork saved for its children, if any.
 	var made *ForkView
 	var forkImage *ForkImage
-	source, release, err := m.beginCaptureFor(id, req.Force)
+	source, release, err := m.beginCaptureForCtx(ctx, id, req.Force)
 	switch {
 	case err == nil && forker != nil:
 		if err := checkForkTenant(custody != nil, source.tenant, req.Tenant, keyTenant); err != nil {
@@ -1169,6 +1190,12 @@ func (m *Manager) forkChild(ctx context.Context, id string, source *Run, image, 
 	if onExpire != "" {
 		child.OnExpire = onExpire
 	}
+	if cpInterval, err := m.resolveCheckpointInterval(req.CheckpointSec, source.checkpointInterval); err != nil {
+		return nil, err
+	} else if cpInterval > 0 {
+		child.checkpointInterval = cpInterval
+		child.nextCheckpointAt = now.Add(cpInterval)
+	}
 	childID := NewULID(now)
 	if requestedID != "" {
 		childID = requestedID
@@ -1317,6 +1344,15 @@ func (m *Manager) destroyStopped(ctx context.Context, current *Run) error {
 				// superseded copy does, and the run there is left alone.
 				m.log.Warn("a stopped run's unconfirmed copy is deleted here only: another daemon has the run", "id", current.ID, "owner", latest.Owner, "generation", latest.Generation, "state", latest.State)
 				notSuperseded = false
+			case latest.State == RecordRunning:
+				// A periodic checkpoint wrote our own running record with a
+				// lost reply before the run stopped, and the stop's own
+				// publish has not landed yet. Adopt its generation so the
+				// tombstone supersedes it cleanly.
+				current.remoteGen = latest.Generation
+			case latest.State == RecordDestroyed:
+				// Already tombstoned in remote storage.
+				notSuperseded = false
 			default:
 				generation, err := m.adoptUnconfirmed(ctx, current.ID, current.snapshot)
 				if err != nil {
@@ -1402,7 +1438,7 @@ func (m *Manager) imageHolderLocked(ref, except string) string {
 		if id == except {
 			continue
 		}
-		if run.snapshot == ref || run.base == ref || slices.Contains(run.images, ref) {
+		if run.snapshot == ref || run.base == ref || slices.Contains(run.images, ref) || slices.Contains(run.checkpoints, ref) {
 			return id
 		}
 	}

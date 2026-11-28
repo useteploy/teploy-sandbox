@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -366,6 +367,36 @@ func (z *fakeZFS) Property(_ context.Context, name, key string) (string, error) 
 				return "filesystem", nil
 			}
 			return "volume", nil
+		}
+		if key == "written" || strings.HasPrefix(key, "written@") {
+			ref := dataset.origin
+			if target, ok := strings.CutPrefix(key, "written@"); ok {
+				ref = target
+			}
+			snap, ok := z.snapshots[ref]
+			if !ok {
+				if key == "written" {
+					// No origin snapshot: sum current files.
+					var total int64
+					for _, data := range dataset.files {
+						total += int64(len(data))
+					}
+					return strconv.FormatInt(total, 10), nil
+				}
+				return "", fmt.Errorf("cannot open '%s': snapshot does not exist", ref)
+			}
+			var delta int64
+			for path, data := range dataset.files {
+				if prev, exists := snap.files[path]; !exists || !bytes.Equal(prev, data) {
+					delta += int64(max(len(data), 1))
+				}
+			}
+			for path := range snap.files {
+				if _, exists := dataset.files[path]; !exists {
+					delta += 1
+				}
+			}
+			return strconv.FormatInt(delta, 10), nil
 		}
 		if value, ok := dataset.props[key]; ok {
 			return value, nil

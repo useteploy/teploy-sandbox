@@ -89,7 +89,7 @@ Returned by create, stop, resume and fork, and in `GET /v1/runs`.
 | `forkedFrom` | string | Only on a fork |
 | `warm` | object | Only with a warm volume: `{repo, booted, lockHash?, repoDir?}` |
 | `lease` | object | Only while a lease is held: `{holder, generation, expiresAt}` |
-| `remote` | object | Only with remote storage, on a stopped run: `{state, generation?, snapshot?, local, storedBytes?, uploadMs?, incremental?, durableAt?, error?}`, `state` one of `pending`, `durable`, `failed`, `superseded` |
+| `remote` | object | Only with remote storage (or when periodic checkpoints ran): `{state?, generation?, snapshot?, local, storedBytes?, uploadMs?, incremental?, durableAt?, lastCheckpoint?, error?}`, `state` one of `pending`, `durable`, `failed`, `superseded`. When periodic disk checkpoints (`--checkpoint-interval`) run on a running run, `lastCheckpoint` reports `{at, snapshot, pauseMs, storedBytes?, incremental?}` |
 | `access` | object | Only when the daemon has access on (`--access-addr`): `{epoch, ports: [{port, visibility, protocol}], streams}`. See [Access](#access) |
 | `memory` | object | Only when the daemon keeps memory images (`--vm-memory-snapshots`, vm driver), on a stopped run: `{state, image?, paused?, error?}`. `state` is `saved` (there is an image, and `image` names it), `failed` (the stop saved none; `error` says why), `evicted` (there was one and it was dropped, or a resume did not use it; `error` says why) or `none` (there is none and this daemon did not record why). `paused` is `true` while the stopped run's VM is kept paused in place during its `--vm-stop-grace` window (omitted when false or when `--vm-stop-grace` is 0). An image is a cache: a resume that cannot use it boots the disk, as without one |
 | `resumedFrom` | string | Only when the daemon keeps memory images, on a run that daemon resumed: `paused` (the VM was still paused in its `--vm-stop-grace` window and resumed in place, keeping its slot and network), `memory` (the VM was restored from its image) or `disk` (it was booted from its disk snapshot). Absent on a run that was never resumed |
@@ -146,12 +146,18 @@ resumed on another daemon from remote storage starts at zero there, as
 
 | Route | Request | Success | Errors |
 |---|---|---|---|
-| `POST /v1/runs` | `{image, env?, ttlSec?, network?, egressAllow?, limits?: {memoryMb?, cpus?, pids?}, warm?: {repo, path?}, user?, labels?, onExpire?}` | 201, the run | 400, 503 |
+| `POST /v1/runs` | `{image, env?, ttlSec?, network?, egressAllow?, limits?: {memoryMb?, cpus?, pids?}, warm?: {repo, path?}, user?, labels?, onExpire?, checkpointSec?}` | 201, the run | 400, 503 |
 | `GET /v1/runs` | | 200 `{runs: [run…]}` | |
 | `DELETE /v1/runs/{id}` | | 204 | 404, 409 |
 | `POST /v1/runs/{id}/stop` | | 200, the run (`state: "stopped"`) | 404, 409 |
 | `POST /v1/runs/{id}/resume` | `{ttlSec?, takeover?}` | 200, the run | 400, 404, 409, 503 |
-| `POST /v1/runs/{id}/fork` | `{ttlSec?, labels?, onExpire?, count?, force?}` | 201, the new run; with `count` > 1, `{runs: [run, ...]}` | 400, 404, 409, 500, 503 |
+| `POST /v1/runs/{id}/fork` | `{ttlSec?, labels?, onExpire?, checkpointSec?, count?, force?}` | 201, the new run; with `count` > 1, `{runs: [run, ...]}` | 400, 404, 409, 500, 503 |
+
+`checkpointSec` (optional; minimum `60`, at most `--checkpoint-interval`)
+sets a per-run periodic disk checkpoint cadence on create or fork (0 or
+omitted inherits `--checkpoint-interval`, or the parent's cadence on
+fork). A daemon without `--checkpoint-interval` answers 400 to a
+non-zero `checkpointSec`.
 
 Fork's `count` (> 1; 1 to 16, default 1) and `force: true` need a daemon
 that keeps memory images (`--vm-memory-snapshots`); any other answers 400

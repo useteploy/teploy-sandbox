@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,7 +80,7 @@ func TestR1CrossHostMemoryDifferentClassFallsBackToDiskWithoutFetching(t *testin
 	}
 
 	a := newHost(t, bucket, "host-a", nil)
-	b := newHostObjs(t, bucket, wrappedB, "host-b", nil, nil, nil)
+	b := newHostObjs(t, bucket, wrappedB, "host-b", nil, nil)
 	keepMemory(t, a)
 	keepMemory(t, b)
 	b.driver.images.class.id = "different-cpu-class-digest"
@@ -160,24 +163,30 @@ func TestR1CrossHostMemoryCorruptOrMissingFallsBackToDisk(t *testing.T) {
 	must(t, b.manager.Destroy(bg, created.ID))
 }
 
-func TestR1CrossHostMemoryPushedCustodyAndTamperFallback(t *testing.T) {
+// A run stopped with its memory on host-a, in pushed key custody, resumes
+// from that memory on host-b once Cloud supplies the stopped record's key;
+// the supplied key is dropped from host-b afterwards, as for a disk-only
+// resume.
+func TestR1CrossHostMemoryPushedCustody(t *testing.T) {
 	bucket := offhosttest.NewMemory()
-	kms := newFakeKMS(t)
-	a := newPushedHost(t, bucket, "host-a", kms)
-	b := newPushedHost(t, bucket, "host-b", kms)
+	kms := newTrackedCloudKMS()
+	a := newPushedHost(t, bucket, bucket, "host-a", nil, "")
+	b := newPushedHost(t, bucket, bucket, "host-b", nil, "")
 	keepMemory(t, a.remoteHost)
 	keepMemory(t, b.remoteHost)
+	allBases := mergeBlessed(a.blessed, b.blessed)
+	a.blessed, b.blessed = allBases, allBases
 
+	const tenant = "acme"
 	runID := run.NewULID(time.Now())
-	k1 := kms.mint(t, "acme", runID)
-	bases := map[string]string{offhost.BaseID(goldenGUID): a.goldenStreamHash(t)}
+	k1, _ := kms.mint(t, tenant, runID)
 
 	created, err := a.manager.Create(bg, run.CreateRequest{
 		ID:     runID,
 		Image:  GoldenImage,
-		Tenant: "acme",
+		Tenant: tenant,
 		Keys:   &run.KeyBundle{Hold: &k1},
-		Bases:  bases,
+		Bases:  a.blessed,
 	})
 	must(t, err)
 	a.write(t, created.ID, []byte("pushed-custody-memory"))
@@ -190,10 +199,14 @@ func TestR1CrossHostMemoryPushedCustodyAndTamperFallback(t *testing.T) {
 	}
 
 	// Host-b resumes in pushed custody mode with fresh k2 + open k1 + expect.
-	k2 := kms.mint(t, "acme", runID)
+	// Create wiped the raw bytes of the k1 it was given, so Cloud hands out
+	// its own copy of k1, as it would on a 428.
+	k2, _ := kms.mint(t, tenant, runID)
+	open1 := kms.byKID[k1.KID]
+	open1.Run = runID
 	resumedB, err := b.manager.ResumeWith(bg, runID, run.ResumeRequest{
-		Keys:  &run.KeyBundle{Hold: &k2, Open: []run.PushedKey{k1}},
-		Bases: bases,
+		Keys:  &run.KeyBundle{Hold: copyKey(k2), Open: []run.PushedKey{open1}},
+		Bases: b.blessed,
 		Expect: &run.RemoteExpect{
 			Generation: stoppedA.Remote.Generation,
 			Snapshot:   stoppedA.Remote.Snapshot,
@@ -210,7 +223,7 @@ func TestR1CrossHostMemoryPushedCustodyAndTamperFallback(t *testing.T) {
 		t.Fatalf("pushed custody state = %q, want pushed-custody-memory", got)
 	}
 	// Verify k1 (open key) was dropped from host-b's PushedKeySource after resume.
-	if _, unwrapErr := b.pushed.Unwrap("acme", runID, k1.Wrapped); !errors.Is(unwrapErr, offhost.ErrNeedKey) {
+	if _, unwrapErr := b.source.Unwrap(tenant, runID, k1.Wrapped); !errors.Is(unwrapErr, offhost.ErrNeedKey) {
 		t.Fatalf("host-b retained open key k1 after memory resume: %v", unwrapErr)
 	}
 	must(t, b.manager.Destroy(bg, runID))
@@ -353,4 +366,74 @@ func (g *getCountingObjects) GetWithETag(ctx context.Context, key string, limit 
 		g.onGet(key)
 	}
 	return g.Objects.GetWithETag(ctx, key, limit)
+}
+
+// An imported image is sealed as a saved one is. The VM restored from
+// either runs as another user and reads the image through its jail's
+// read-only bind, so the directory must be open to it. The fakes here
+// never read a sealed image as the VM's user, which is how a directory
+// only the sealed owner can enter would pass every other test and make
+// each cross-host resume fall back to the disk on a host.
+func TestR1AnImportedImageIsSealedAsASavedOne(t *testing.T) {
+	bucket := offhosttest.NewMemory()
+	a := newHost(t, bucket, "host-a", nil)
+	b := newHost(t, bucket, "host-b", nil)
+	keepMemory(t, a)
+	keepMemory(t, b)
+
+	created := a.startRun(t, []byte("r1-sealed-alike"))
+	a.stop(t, created.ID)
+	saved := memoryView(t, a.manager, created.ID).Image
+	savedModes := imageModes(t, a, saved)
+	if savedModes.dir != 0o755 {
+		t.Fatalf("a saved image's directory has mode %04o, want 0755", savedModes.dir)
+	}
+
+	if _, err := b.manager.Resume(bg, created.ID, 0); err != nil {
+		t.Fatalf("host-b resume: %v", err)
+	}
+	ids := b.imageIDs()
+	if len(ids) != 1 {
+		t.Fatalf("host-b keeps images %v, want the one it imported", ids)
+	}
+	imported := imageModes(t, b, ids[0])
+	if imported.dir != 0o755 {
+		t.Fatalf("the imported image's directory has mode %04o, want 0755 as a saved one's: the VM restored from it cannot enter it", imported.dir)
+	}
+	for _, name := range []string{imageConfigFile, imageStateFile, imageMemoryFile} {
+		if imported.files[name] != 0o444 || imported.files[name] != savedModes.files[name] {
+			t.Fatalf("the imported image's %s has mode %04o; a saved one's has %04o, want 0444", name, imported.files[name], savedModes.files[name])
+		}
+	}
+	must(t, b.manager.Destroy(bg, created.ID))
+}
+
+// sealedModes is the mode of an image's directory and of each of its
+// three files; imageModes reads them.
+type sealedModes struct {
+	dir   fs.FileMode
+	files map[string]fs.FileMode
+}
+
+func imageModes(t *testing.T, h *remoteHost, id string) sealedModes {
+	t.Helper()
+	h.driver.images.mu.Lock()
+	img := h.driver.images.known[id]
+	h.driver.images.mu.Unlock()
+	if img == nil {
+		t.Fatalf("%s does not keep the image %s", h.name, id)
+	}
+	info, err := os.Lstat(img.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := sealedModes{dir: info.Mode().Perm(), files: map[string]fs.FileMode{}}
+	for _, name := range imageFiles {
+		info, err := os.Lstat(filepath.Join(img.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.files[name] = info.Mode().Perm()
+	}
+	return out
 }

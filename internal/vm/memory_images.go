@@ -604,13 +604,26 @@ func (s *memoryImages) beginImport(ctx context.Context, memoryMB int) (*image, e
 	return s.beginImage(ctx, "", memoryMB, s.sealedUID, false, "", "")
 }
 
-// sealImport seals a freshly imported image dataset: chowns its files to
-// sealedUID, sets readonly=on, and verifies the image invariants.
+// sealImport seals a freshly imported image as a stop seals the one it
+// made: its files and its directory are the sealed owner's, and the
+// dataset is read-only. The directory is readable by others, as a
+// sealed image's always is: the VM restored from it runs as another
+// user, and reads the image through its jail's read-only bind. The
+// daemon wrote every file here itself, under a directory that was the
+// sealed owner's alone from its creation, so a path names what it
+// seems to (seal goes through a descriptor because a VM wrote its
+// files).
 func (s *memoryImages) sealImport(ctx context.Context, img *image) error {
 	for _, name := range imageFiles {
 		if err := s.chown(filepath.Join(img.dir, name), s.sealedUID, s.sealedUID); err != nil {
 			return fmt.Errorf("chown %s: %w", name, err)
 		}
+	}
+	// Refused is not an error here, as it is not in seal: verifyImage
+	// refuses the image for an owner it does not expect.
+	_ = s.chown(img.dir, s.sealedUID, s.sealedUID)
+	if err := os.Chmod(img.dir, 0o755); err != nil {
+		return fmt.Errorf("open the image's directory to the VM restored from it: %w", err)
 	}
 	if err := s.zfs.SetProperty(ctx, img.dataset, propReadonly, "on"); err != nil {
 		return fmt.Errorf("set readonly on %s: %w", img.dataset, err)

@@ -18,7 +18,7 @@ import (
 
 func newCustodyMemoryStore(t *testing.T, objs Objects) (*Store, *Keyring, *LocalKeySource) {
 	t.Helper()
-	fmk := testKeyring(t)
+	fmk := testKeyring(t, 1)
 	root := make([]byte, KeySize)
 	for i := range root {
 		root[i] = byte(0x30 + i)
@@ -44,8 +44,8 @@ func TestMemorySnapshotPurposeInvariants(t *testing.T) {
 
 	const (
 		runID  = "01JMEM00000000000000000001"
-		diskID = "01jmemdisk0000000000000001"
-		memID  = "01jmemimg00000000000000001"
+		diskID = "01jmemdsk00000000000000001"
+		memID  = "01jmemmmy00000000000000001"
 	)
 	hold, err := src.Mint("acme", runID)
 	if err != nil {
@@ -99,7 +99,7 @@ func TestMemorySnapshotPurposeInvariants(t *testing.T) {
 	if got.Purpose != PurposeMemory || got.DiskSnapshot != diskID || got.Tenant != "acme" || got.KID != hold.KID {
 		t.Fatalf("unexpected manifest fields: %+v", got)
 	}
-	snaps := newFakeSnapshots()
+	snaps := newPool()
 	svc := NewService(store, snaps, Config{Daemon: "host-a"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := svc.DeleteSnapshot(ctx, snaps.Ref(memID)); !errors.Is(err, run.ErrNotCallerSnapshot) {
 		t.Fatalf("DeleteSnapshot on memory image: got %v, want ErrNotCallerSnapshot", err)
@@ -127,9 +127,9 @@ func TestMemorySnapshotGCPairingAndSameRoundCondemnation(t *testing.T) {
 
 	const (
 		runID   = "01JGC000000000000000000001"
-		disk1ID = "01jgcdisk00000000000000001"
+		disk1ID = "01jgcdsk000000000000000001"
 		mem1ID  = "01jgcmem000000000000000001"
-		disk2ID = "01jgcdisk00000000000000002"
+		disk2ID = "01jgcdsk000000000000000002"
 	)
 	hold, err := src.Mint("acme", runID)
 	if err != nil {
@@ -244,7 +244,7 @@ func TestMemoryCustodyAdversarial1_FMKOnlyNoHoldKey(t *testing.T) {
 
 	const (
 		runID  = "01JADV10000000000000000001"
-		diskID = "01jadv1disk000000000000001"
+		diskID = "01jadv1dsk0000000000000001"
 		memID  = "01jadv1mem0000000000000001"
 	)
 	hold, err := src.Mint("acme", runID)
@@ -286,7 +286,7 @@ func TestMemoryCustodyAdversarial1_FMKOnlyNoHoldKey(t *testing.T) {
 	attackerStore := NewStore(objs, "fleet", fmk, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	attackerStore.SetKeySource(NewPushedKeySource())
 	attackerStore.SetPushed(true)
-	attackerSvc := NewService(attackerStore, newFakeSnapshots(), Config{Daemon: "attacker"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	attackerSvc := NewService(attackerStore, newPool(), Config{Daemon: "attacker"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	var dst bytes.Buffer
 	if err := attackerSvc.DownloadMemory(ctx, run.DownloadMemoryRequest{
@@ -300,7 +300,7 @@ func TestMemoryCustodyAdversarial1_FMKOnlyNoHoldKey(t *testing.T) {
 
 	// Attacker with FMK tries to forge a v1 memory manifest for a custody host:
 	// DownloadMemory must refuse it.
-	const forgedID = "01jadv1forged0000000000001"
+	const forgedID = "01jadv1frged00000000000001"
 	v1Key, err := fmk.NewKey(runID)
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +311,7 @@ func TestMemoryCustodyAdversarial1_FMKOnlyNoHoldKey(t *testing.T) {
 	}, v1Key, strings.NewReader("forged-memory")); err != nil {
 		t.Fatal(err)
 	}
-	victimSvc := NewService(store, newFakeSnapshots(), Config{Daemon: "victim"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	victimSvc := NewService(store, newPool(), Config{Daemon: "victim"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := victimSvc.DownloadMemory(ctx, run.DownloadMemoryRequest{
 		ID: forgedID, Run: runID, DiskID: diskID, Tenant: "acme",
 	}, &dst); !errors.Is(err, ErrV1Refused) {
@@ -328,12 +328,12 @@ func TestMemoryCustodyAdversarial2_CrossTenantSwapRefused(t *testing.T) {
 	store, fmk, src := newCustodyMemoryStore(t, objs)
 
 	const (
-		runA   = "01JADV2A000000000000000001"
-		diskA  = "01jadv2diska00000000000001"
-		memA   = "01jadv2mema000000000000001"
-		runB   = "01JADV2B000000000000000002"
-		diskB  = "01jadv2diskb00000000000002"
-		memB   = "01jadv2memb000000000000002"
+		runA  = "01JADV2A000000000000000001"
+		diskA = "01jadv2dsk0a00000000000001"
+		memA  = "01jadv2mema000000000000001"
+		runB  = "01JADV2B000000000000000002"
+		diskB = "01jadv2dsk0b00000000000002"
+		memB  = "01jadv2memb000000000000002"
 	)
 	holdA, err := src.Mint("tenant-a", runA)
 	if err != nil {
@@ -392,7 +392,7 @@ func TestMemoryCustodyAdversarial2_CrossTenantSwapRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svc := NewService(store, newFakeSnapshots(), Config{Daemon: "host-b"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc := NewService(store, newPool(), Config{Daemon: "host-b"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	var dst bytes.Buffer
 	if err := svc.DownloadMemory(ctx, run.DownloadMemoryRequest{
 		ID: memB, Run: runB, DiskID: diskB, Tenant: "tenant-b", ExpectKID: holdB.KID,
@@ -414,7 +414,7 @@ func TestMemoryCustodyAdversarial6_SupersededHoldKeyRefused(t *testing.T) {
 
 	const (
 		runID  = "01JADV60000000000000000001"
-		diskID = "01jadv6disk000000000000001"
+		diskID = "01jadv6dsk0000000000000001"
 		memID  = "01jadv6mem0000000000000001"
 	)
 	k1, err := src.Mint("acme", runID)
@@ -435,7 +435,7 @@ func TestMemoryCustodyAdversarial6_SupersededHoldKeyRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svc := NewService(store, newFakeSnapshots(), Config{Daemon: "host-b"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc := NewService(store, newPool(), Config{Daemon: "host-b"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	var dst bytes.Buffer
 	if err := svc.DownloadMemory(ctx, run.DownloadMemoryRequest{
 		ID: memID, Run: runID, DiskID: diskID, Tenant: "acme",
@@ -459,7 +459,7 @@ func TestMemoryCustodyAdversarial14_RekeyAndCollectLeavesNothingUnderOldKey(t *t
 
 	const (
 		runID  = "01JADV14000000000000000001"
-		diskID = "01jadv14disk00000000000001"
+		diskID = "01jadv14dsk000000000000001"
 		memID  = "01jadv14mem000000000000001"
 	)
 	k1, err := src.Mint("acme", runID)
@@ -522,7 +522,7 @@ func TestMemoryCustodyAdversarial14_RekeyAndCollectLeavesNothingUnderOldKey(t *t
 	if rec.KID != k2.KID || rec.MemorySnapshot != memID {
 		t.Fatalf("record after rekey: kid=%s mem=%s, want kid=%s mem=%s", rec.KID, rec.MemorySnapshot, k2.KID, memID)
 	}
-	svc := NewService(store, newFakeSnapshots(), Config{Daemon: "host-a"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc := NewService(store, newPool(), Config{Daemon: "host-a"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	var got bytes.Buffer
 	if err := svc.DownloadMemory(ctx, run.DownloadMemoryRequest{
 		ID: memID, Run: runID, DiskID: diskID, Tenant: "acme",
@@ -571,8 +571,14 @@ func TestMemoryCustodyAdversarial14_RekeyAndCollectLeavesNothingUnderOldKey(t *t
 	}
 
 	// Also verify FMK rotation preserves Record.MemorySnapshot and Manifest.DiskSnapshot.
-	nextFMK, err := NewKeyring(bytes.Repeat([]byte{0x99}, KeySize), fmk.raw)
+	// The fleet's next key, which still opens what the current one wrapped
+	// (newCustodyMemoryStore's keyring is filled with 1s).
+	nextFMK, err := NewKeyring(bytes.Repeat([]byte{0x99}, KeySize))
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer nextFMK.Close()
+	if err := nextFMK.AddPrevious(bytes.Repeat([]byte{1}, KeySize)); err != nil {
 		t.Fatal(err)
 	}
 	rotStore := NewStore(objs, "fleet", nextFMK, slog.New(slog.NewTextHandler(io.Discard, nil)))

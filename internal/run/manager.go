@@ -249,8 +249,8 @@ type Run struct {
 	// stopped VM is kept paused in its --vm-stop-grace window (never
 	// persisted); pausedEvicted records an eviction that raced with stopIf.
 	// All guarded by Manager.mu, and replaced, never mutated.
-	memory        *MemoryImage
-	memoryNote    *memoryNote
+	memory     *MemoryImage
+	memoryNote *memoryNote
 	// remoteMemory describes the off-host memory image paired with this run's
 	// current stop or explicit memory checkpoint (R1, no host-local key).
 	remoteMemory *RemoteMemoryMeta
@@ -260,8 +260,8 @@ type Run struct {
 	checkpointMemory       *MemoryImage
 	lastMemoryCheckpointAt time.Time
 	resumedFrom            string
-	paused        bool
-	pausedEvicted bool
+	paused                 bool
+	pausedEvicted          bool
 	// forkView is how this run was made, when it is a fork's child made
 	// by a driver that keeps memory images (fork_memory.go). Guarded by
 	// Manager.mu, set before the run is registered and never mutated.

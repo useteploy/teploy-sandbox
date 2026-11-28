@@ -70,7 +70,7 @@ Usage:
                        [--vm-subnet 10.209.0.0/16] [--vm-dns 192.0.2.53,...] [--vm-open-private]
                        [--vm-disk-mbps 256] [--vm-disk-iops 16000] [--vm-net-mbit 200] [--vm-net-connections 4096]
                        [--vm-max-runs 0] [--vm-warm 2x2048=3,...] [--vm-warm-boots 2] [--vm-warm-headroom-mb 1024]
-                       [--vm-memory-snapshots [--vm-image-dataset POOL/teploy-img] [--remote-host-secret-file PATH]]
+                       [--vm-memory-snapshots [--vm-image-dataset POOL/teploy-img] [--vm-stop-grace 0s] [--remote-host-secret-file PATH]]
                        [--remote-endpoint https://s3.example.com --remote-bucket NAME --remote-key-file PATH
                         [--remote-kms local|pushed] [--remote-legacy-read]
                         [--remote-prefix P] [--remote-region us-east-1] [--remote-path-style]
@@ -157,6 +157,8 @@ func serve(args []string) error {
 		"vm driver: at a stop, also save each VM's memory into an encrypted image of its own on the pool, so that a resume on this host restores the VM instead of booting it; the disk snapshot is still taken, and is what a resume falls back to whenever the image cannot be used. Images go from a pool below its reserve, oldest stop first (the --remote-pool-reserve share). Off, nothing is saved")
 	vmImageDataset := flags.String("vm-image-dataset", envOr("SBX_VM_IMAGE_DATASET", ""),
 		"vm driver with --vm-memory-snapshots: the ZFS dataset the memory images are created under, inside the pool (default <vm-pool>/teploy-img)")
+	vmStopGrace := flags.Duration("vm-stop-grace", envDuration("SBX_VM_STOP_GRACE", 0),
+		"vm driver with --vm-memory-snapshots: keep a stopped run's VM paused in place for up to this duration while host MemAvailable stays above --vm-warm-headroom-mb (0 disables paused grace); evicted LRU under memory or capacity pressure with fallback to its memory image")
 	hostSecretFile := flags.String("remote-host-secret-file", envOr("SBX_REMOTE_HOST_SECRET_FILE", hostsecret.DefaultPath),
 		"a file holding this host's secret (32 random bytes, made 0600 the first time it is needed): what is sealed for this host alone, today the keys of the vm driver's memory images. Keep it outside --state-dir and out of backups; losing it loses nothing durable (every memory image becomes unusable, and the runs resume from their disks)")
 	usageInterval := flags.Duration("usage-interval", envDuration("SBX_USAGE_INTERVAL", 0),
@@ -194,6 +196,17 @@ func serve(args []string) error {
 	overlayPrefixes, err := server.ParseOverlayCIDRs(*overlayCIDR)
 	if err != nil {
 		return err
+	}
+	if *vmStopGrace < 0 {
+		return errors.New("vm-stop-grace must not be negative")
+	}
+	if *vmStopGrace > 0 {
+		if *driverName != driverVM {
+			return errors.New("vm-stop-grace: paused grace is the vm driver's (--driver vm)")
+		}
+		if !*vmMemorySnapshots {
+			return errors.New("vm-stop-grace requires --vm-memory-snapshots")
+		}
 	}
 	if *vmMemorySnapshots {
 		if *driverName != driverVM {
@@ -361,6 +374,7 @@ func serve(args []string) error {
 			ImageDataset:    *vmImageDataset,
 			HostSecret:      *hostSecretFile,
 			PoolReserve:     *remote.reserve,
+			StopGrace:       *vmStopGrace,
 		}, log)
 		if err != nil {
 			return err

@@ -75,11 +75,16 @@ func snapshotTimeout(memoryMB int) time.Duration {
 // limit covers it (cell.raiseMemoryLimit): from the pause until the
 // image is sealed, and no longer (see below).
 func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef string) (*run.MemoryImage, string, error) {
+	record, _, note, err := d.saveMemory(ctx, runID, containerID, snapshotRef, false)
+	return record, note, err
+}
+
+func (d *Driver) saveMemory(ctx context.Context, runID, containerID, snapshotRef string, keepPaused bool) (*run.MemoryImage, bool, string, error) {
 	d.mu.Lock()
 	current, ok := d.machines[containerID]
 	d.mu.Unlock()
 	if !ok {
-		return nil, "", fmt.Errorf("no vm for %s", containerID)
+		return nil, false, "", fmt.Errorf("no vm for %s", containerID)
 	}
 	// Everything that must not be left half done runs detached from the
 	// request that asked for the VM: each under a deadline of its own,
@@ -121,6 +126,10 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 			}
 		}
 	}
+	// Decide before pausing whether this VM can stay paused after sealing its
+	// memory image: only when an image is being saved and host MemAvailable
+	// stays above the shared headroom floor (evicting older LRU paused VMs if needed).
+	holdPaused := keepPaused && alive && img != nil && d.canKeepPaused(ctx, runID)
 
 	// For the moment the image is written the VM's memory limit covers
 	// it (cell.raiseMemoryLimit): the snapshot of a VM restored from an
@@ -137,16 +146,19 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 	// and given back once the image is sealed (or given up), before the
 	// VM resumes (see resume, and the closure Capture runs). Best effort
 	// both ways, and said: without the room the stop is the stop it was,
-	// and a limit that could not be put back goes with the VM's group.
+	// and a limit that could not be put back goes with the VM's group
+	// (and disqualifies keeping the VM paused for a later resume).
 	var raised bool
-	putBack := func() {
+	putBack := func() error {
 		if !raised {
-			return
+			return nil
 		}
 		raised = false
 		if err := current.machine.RestoreMemoryLimit(); err != nil {
 			d.log.Warn("the VM's memory limit was not put back; it goes with the VM's group", "name", containerID, "error", err)
+			return err
 		}
+		return nil
 	}
 	raise := func() {
 		if err := current.machine.RaiseMemoryLimit(imageNeedsBytes(current.memoryMB)); err != nil {
@@ -159,7 +171,7 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 	// back where nothing writes the image any more, so this finds
 	// nothing to do; it is here so that no way out can leave a running
 	// guest with the room.
-	defer putBack()
+	defer func() { _ = putBack() }()
 
 	if !alive {
 		// Nothing is asked of a VM that is not there, as for every capture
@@ -167,7 +179,7 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 		err := d.volumes.Capture(ctx, containerID, snapshotRef, func() (func() error, error) {
 			return func() error { return nil }, nil
 		})
-		return nil, note, err
+		return nil, false, note, err
 	}
 	syncCtx, cancelSync := context.WithTimeout(ctx, syncTimeout)
 	err := current.machine.Agent().Sync(syncCtx)
@@ -178,7 +190,7 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 			defer cancel()
 			d.images.abandon(cleanupCtx, img)
 		}
-		return nil, "", fmt.Errorf("flush guest filesystems: %w", err)
+		return nil, false, "", fmt.Errorf("flush guest filesystems: %w", err)
 	}
 	// resumeWait is how long the VM's resume is given. A pause's, unless
 	// the hypervisor's snapshot did not answer in time: it goes on
@@ -195,7 +207,7 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 	// room, and only for the moment until the resume returns; where the
 	// hypervisor answered, the room is given back before the VM resumes.
 	resume := func() error {
-		defer putBack()
+		defer func() { _ = putBack() }()
 		resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resumeWait)
 		defer cancel()
 		if err := current.machine.Resume(resumeCtx); err != nil {
@@ -213,6 +225,7 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 		d.images.abandon(cleanupCtx, img)
 		img = nil
 	}
+	stayedPaused := false
 	err = d.volumes.Capture(ctx, containerID, snapshotRef, func() (func() error, error) {
 		pauseCtx, cancel := context.WithTimeout(ctx, pauseTimeout)
 		defer cancel()
@@ -251,7 +264,7 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 				// context's), a dropped connection, a context that ran
 				// out. The hypervisor may still be writing then.
 				return func() error {
-					putBack()
+					_ = putBack()
 					return resume()
 				}, nil
 			}
@@ -267,12 +280,16 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 			// first, so that it has no path left to its image.
 			cleanupCtx, cancel := detached()
 			defer cancel()
-			if err := d.images.seal(cleanupCtx, img); err == nil && current.machine.HasMount(target) {
-				err = errors.New("the image is still mounted in the VM's jail")
+			sealErr := d.images.seal(cleanupCtx, img)
+			if sealErr == nil && current.machine.HasMount(target) {
+				sealErr = errors.New("the image is still mounted in the VM's jail")
 			}
-			if err != nil {
-				note = "the image was not sealed: " + err.Error()
+			if sealErr != nil {
+				note = "the image was not sealed: " + sealErr.Error()
 				giveBack()
+				holdPaused = false
+				_ = putBack()
+				return resume()
 			}
 			// Sealed or given up, nothing writes the image now. The
 			// limit is the VM's own again before the VM runs: a running
@@ -289,8 +306,18 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 			// restored from, which is reclaimed.
 			// What a hypervisor taken over may have made of the room
 			// while its VM was paused is what the kill is for; its VM
-			// goes with the stop.
-			putBack()
+			// goes with the stop (and if RestoreMemoryLimit fails we
+			// never keep the over-limit VM paused for later resume).
+			if limitErr := putBack(); limitErr != nil {
+				holdPaused = false
+			}
+			if holdPaused {
+				// Keep the VM paused in its --vm-stop-grace window so it
+				// never executes a single instruction past the disk+memory
+				// snapshot pair.
+				stayedPaused = true
+				return nil
+			}
 			return resume()
 		}, nil
 	})
@@ -298,11 +325,17 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 		// The disk capture failed: nothing has changed, and the image is
 		// nobody's.
 		giveBack()
-		return nil, "", err
+		if stayedPaused {
+			_ = resume()
+		}
+		return nil, false, "", err
 	}
 	if img == nil {
+		if stayedPaused {
+			_ = resume()
+		}
 		d.log.Info("vm stopped without a memory image", "name", containerID, "why", note)
-		return nil, note, nil
+		return nil, false, note, nil
 	}
 	// The record pairs the image with the disk snapshot it was saved
 	// beside, by the snapshot's guid: an image is only ever restored
@@ -314,13 +347,36 @@ func (d *Driver) SaveMemory(ctx context.Context, runID, containerID, snapshotRef
 		var record run.MemoryImage
 		what := run.MemoryImage{Disk: guid, DiskNode: current.machine.Disk(), MAC: current.mac, ConfigMAC: instanceConfigMAC(current), CPUs: current.cpus, MemoryMB: current.memoryMB}
 		if record, err = d.images.handOver(runID, img, what); err == nil {
+			if stayedPaused {
+				p := &pausedInstance{
+					runID:       runID,
+					containerID: containerID,
+					snapshotRef: snapshotRef,
+					inst:        current,
+					pausedAt:    d.clock(),
+					done:        make(chan struct{}),
+				}
+				d.mu.Lock()
+				if d.paused == nil {
+					d.paused = map[string]*pausedInstance{}
+				}
+				delete(d.machines, containerID)
+				d.paused[runID] = p
+				d.mu.Unlock()
+				go d.watchPaused(p)
+				d.log.Info("vm memory image saved; keeping VM paused for grace", "name", containerID, "run", runID, "image", img.id, "memoryMb", current.memoryMB, "grace", d.StopGrace().String())
+				return &record, true, "", nil
+			}
 			d.log.Info("vm memory image saved", "name", containerID, "image", img.id, "memoryMb", current.memoryMB)
-			return &record, "", nil
+			return &record, false, "", nil
 		}
+	}
+	if stayedPaused {
+		_ = resume()
 	}
 	d.log.Error("vm memory image not recorded; it is removed, and the run resumes from its disk", "name", containerID, "image", img.id, "error", err)
 	giveBack()
-	return nil, "the image could not be recorded: " + err.Error(), nil
+	return nil, false, "the image could not be recorded: " + err.Error(), nil
 }
 
 // MemoryShortBy is run.MemoryKeeper.MemoryShortBy: how many bytes the
@@ -385,7 +441,7 @@ func (d *Driver) ResumeMemory(ctx context.Context, runID string, spec run.Create
 	if err != nil {
 		return "", "", "", fmt.Errorf("%w: %w", run.ErrMemoryNotTried, err)
 	}
-	admitted, err := d.admit(spec.Name)
+	admitted, err := d.admitFor(ctx, spec.Name, spec.MemoryMB)
 	if err != nil {
 		return "", "", "", fmt.Errorf("%w: %w", run.ErrMemoryNotTried, err)
 	}

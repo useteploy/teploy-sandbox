@@ -92,6 +92,14 @@ type Driver struct {
 	// restoreReady is how long a restored guest's agent has to answer
 	// once its VM runs; 0 is restoreReadyTimeout.
 	restoreReady time.Duration
+	// Paused grace (M2, paused.go): when stopGrace > 0, stopped VMs stay
+	// paused in d.paused (keyed by runID) until resumed, expired, or evicted
+	// LRU under host MemAvailable pressure or MaxRuns demand.
+	stopGrace       time.Duration
+	paused          map[string]*pausedInstance
+	evicting        map[string]chan struct{}
+	onPausedEvicted func(runID string)
+	now             func() time.Time
 }
 
 // bootBackoff is a snapshot whose last boots failed.
@@ -240,7 +248,7 @@ func (d *Driver) AdmitCreate(req run.CreateRequest) error {
 	// asked early.
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.fullLocked()
+	return d.activeFullLocked()
 }
 
 // checkCreate refuses a create this driver cannot honour, before
@@ -276,9 +284,18 @@ func (d *Driver) checkCreate(spec run.CreateSpec) (int, error) {
 	return proxyPort, nil
 }
 
+// activeFullLocked is ErrAtCapacity when active (non-evictable) VMs already
+// fill MaxRuns. Paused VMs in stop grace are evictable and yield in admitFor.
+func (d *Driver) activeFullLocked() error {
+	if has := len(d.machines) + d.creating; d.MaxRuns > 0 && has >= d.MaxRuns {
+		return fmt.Errorf("%w: this daemon runs at most %d VMs at once (--vm-max-runs), and has %d", run.ErrAtCapacity, d.MaxRuns, has)
+	}
+	return nil
+}
+
 // fullLocked is ErrAtCapacity when runs have as many VMs as they may.
 func (d *Driver) fullLocked() error {
-	if has := len(d.machines) + d.creating; d.MaxRuns > 0 && has >= d.MaxRuns {
+	if has := len(d.machines) + len(d.paused) + d.creating; d.MaxRuns > 0 && has >= d.MaxRuns {
 		return fmt.Errorf("%w: this daemon runs at most %d VMs at once (--vm-max-runs), and has %d", run.ErrAtCapacity, d.MaxRuns, has)
 	}
 	return nil
@@ -306,6 +323,27 @@ func (d *Driver) instance(containerID string) (*instance, error) {
 	default:
 	}
 	return current, nil
+}
+
+// instanceOrPaused returns the active instance for containerID, or a paused
+// instance in stop grace if one matches (used by SampleUsage on stop).
+func (d *Driver) instanceOrPaused(containerID string) (*instance, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if current, ok := d.machines[containerID]; ok {
+		select {
+		case <-current.machine.Exited():
+			return nil, fmt.Errorf("the vm for %s is no longer running (it shut down or crashed)", containerID)
+		default:
+			return current, nil
+		}
+	}
+	for _, p := range d.paused {
+		if p.containerID == containerID {
+			return p.inst, nil
+		}
+	}
+	return nil, fmt.Errorf("no vm for %s", containerID)
 }
 
 // vcpus maps the request's CPU limit to whole virtual CPUs. A VM cannot
@@ -342,7 +380,7 @@ func (d *Driver) Create(ctx context.Context, spec run.CreateSpec) (string, error
 	if spec.Image != GoldenImage {
 		ref = spec.Image
 	}
-	admitted, err := d.admit(spec.Name)
+	admitted, err := d.admitFor(ctx, spec.Name, spec.MemoryMB)
 	if err != nil {
 		return "", err
 	}
@@ -533,24 +571,41 @@ type vmUnreachable struct{ err error }
 func (e *vmUnreachable) Error() string { return e.err.Error() }
 func (e *vmUnreachable) Unwrap() error { return e.err }
 
-// admit counts a create against the daemon's limit on VMs, until the
-// returned function is called. A VM a run has, and one that could not be
-// removed, both count.
-func (d *Driver) admit(name string) (func(), error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, exists := d.machines[name]; exists {
-		return nil, fmt.Errorf("a vm named %s already exists", name)
-	}
-	if err := d.fullLocked(); err != nil {
-		return nil, err
-	}
-	d.creating++
-	return func() {
+// admitFor makes room among any LRU paused VMs (for MaxRuns and MemAvailable)
+// before admitting a new VM create/restore. A VM a run has, a paused VM in
+// grace, and one that could not be removed all count against MaxRuns.
+func (d *Driver) admitFor(ctx context.Context, name string, memoryMB int) (func(), error) {
+	d.makePausedRoom(ctx, "", MemoryLimitMB(memoryMB), true, "making room for incoming VM")
+	for {
 		d.mu.Lock()
-		d.creating--
+		if _, exists := d.machines[name]; exists {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("a vm named %s already exists", name)
+		}
+		for _, p := range d.paused {
+			if p.containerID == name {
+				d.mu.Unlock()
+				return nil, fmt.Errorf("a vm named %s already exists", name)
+			}
+		}
+		if err := d.fullLocked(); err != nil {
+			hasPaused := len(d.paused) > 0
+			d.mu.Unlock()
+			if hasPaused {
+				if _, _, ok := d.evictOldestPaused(ctx, "", "making room for incoming VM"); ok {
+					continue
+				}
+			}
+			return nil, err
+		}
+		d.creating++
 		d.mu.Unlock()
-	}, nil
+		return func() {
+			d.mu.Lock()
+			d.creating--
+			d.mu.Unlock()
+		}, nil
+	}
 }
 
 func (d *Driver) track(name string, current *instance) {
@@ -1071,6 +1126,7 @@ func (d *Driver) Gateway() (string, bool) {
 // does not touch the VMs runs have.
 func (d *Driver) Close(ctx context.Context) error {
 	var err error
+	d.EvictAllPaused(ctx)
 	d.mu.Lock()
 	pool := d.pool
 	d.mu.Unlock()

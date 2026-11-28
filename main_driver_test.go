@@ -37,3 +37,37 @@ func TestServeWithTheVMDriverRefusesAHostThatCannotRunVMs(t *testing.T) {
 		}
 	}
 }
+
+func TestServeStopGraceFlags(t *testing.T) {
+	dir := t.TempDir()
+	token := filepath.Join(dir, "token")
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "negative",
+			args: []string{"--driver", "vm", "--vm-memory-snapshots", "--vm-stop-grace", "-1s", "--token-file", token},
+			want: "vm-stop-grace must not be negative",
+		},
+		{
+			name: "docker driver",
+			args: []string{"--driver", "docker", "--vm-stop-grace", "5m", "--token-file", token},
+			want: "vm-stop-grace: paused grace is the vm driver's",
+		},
+		{
+			name: "without memory snapshots",
+			args: []string{"--driver", "vm", "--vm-stop-grace", "5m", "--token-file", token},
+			want: "vm-stop-grace requires --vm-memory-snapshots",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := serve(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

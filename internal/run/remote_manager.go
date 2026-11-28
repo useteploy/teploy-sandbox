@@ -544,6 +544,10 @@ func (m *Manager) evictHeld(ctx context.Context, id string) bool {
 		if !m.confirmDurable(ctx, id, ref, generation) {
 			return false
 		}
+		// Evict any paused VM still cloned from ref before dropping the local
+		// snapshot so ZFS does not promote the paused volume and strand space
+		// or break future incremental sends.
+		m.evictPaused(ctx, id)
 		if err := m.tryRemoveImage(ref); err != nil {
 			m.log.Error("local copy of a durable snapshot not dropped", "id", id, "image", ref, "error", err)
 			return false
@@ -812,6 +816,7 @@ func (m *Manager) pruneAccessFloors(ctx context.Context) {
 // local copies only it held. Remote storage is not touched. The caller
 // holds the run's exclusivity.
 func (m *Manager) forgetHeld(id string) {
+	m.evictPaused(context.Background(), id)
 	m.mu.Lock()
 	live, ok := m.runs[id]
 	if !ok {
@@ -1061,6 +1066,7 @@ func (m *Manager) reconcileRunAs(ctx context.Context, id string, takeover bool, 
 		}
 	}
 	supersede := func(reason string) {
+		m.evictPaused(ctx, id)
 		supersedeLocal := true
 		if m.custody() != nil {
 			supersedeLocal = hasLocal
@@ -1369,6 +1375,7 @@ func (m *Manager) latestRecordAs(ctx context.Context, id, legacyRun string) (Rem
 // error. It reports whether the local epoch was ahead of the record's,
 // which the caller then writes through (writeLocalEpoch).
 func (m *Manager) replaceHeld(id string, adopted *Run) (ahead bool) {
+	m.evictPaused(context.Background(), id)
 	m.mu.Lock()
 	old := m.runs[id]
 	adopted.exclusive = old.exclusive

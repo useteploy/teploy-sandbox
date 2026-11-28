@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 )
 
 // The saved configuration of a memory image (its config.json) is
@@ -35,7 +36,9 @@ type memoryConfigWant struct {
 	savedDisk string
 	// runtimeRoot is this daemon's directory of VM runtime dirs. The
 	// saved vsock socket and the saved Landlock rule must be a VM's,
-	// the same one's, under it.
+	// the same one's, under a daemon's runtime directory of the same
+	// base: this daemon's own, or another daemon's, which is where an
+	// image imported from another host was saved (R1).
 	runtimeRoot string
 	// networked: the run has a network device, and the saved
 	// configuration must have exactly one, with savedMAC.
@@ -382,17 +385,30 @@ func (c chConfig) check(want memoryConfigWant) error {
 	return c.Vsock.plain(chVsockID)
 }
 
+// daemonNameShape is the name of a daemon identity's runtime directory:
+// the first sixteen digits of its identity's hash, in hex
+// (Config.ownerDir).
+var daemonNameShape = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
 // savedVMDir checks that the saved vsock socket and the saved Landlock
-// rule are those of one VM of this daemon's runtime directory: the
+// rule are those of one VM under a daemon's runtime directory: the
 // restoring hypervisor would otherwise be pointed at a socket, or given
-// a rule, that is anything's.
+// a rule, that is anything's. The directory is this daemon's own, or
+// another daemon's of the same runtime base, named as a daemon's is:
+// an image imported from another host was saved under that host's
+// identity (R1). Neither saved path is passed on; both are replaced by
+// the new VM's (rewriteMemoryConfig).
 func savedVMDir(vsockSocket, landlockPath, runtimeRoot string) error {
 	if !filepath.IsAbs(vsockSocket) || filepath.Clean(vsockSocket) != vsockSocket || filepath.Base(vsockSocket) != vsockSocketName {
 		return fmt.Errorf("the saved VM's vsock socket %q is not a VM's", vsockSocket)
 	}
 	dir := filepath.Dir(vsockSocket)
-	if filepath.Dir(dir) != filepath.Clean(runtimeRoot) || !runNameShape.MatchString(filepath.Base(dir)) {
-		return fmt.Errorf("the saved VM's vsock socket %q is not under this daemon's runtime directory", vsockSocket)
+	owner := filepath.Dir(dir)
+	runtimeRoot = filepath.Clean(runtimeRoot)
+	anotherDaemon := filepath.Base(owner) != filepath.Base(runtimeRoot)
+	if (anotherDaemon && !daemonNameShape.MatchString(filepath.Base(owner))) ||
+		filepath.Dir(owner) != filepath.Dir(runtimeRoot) || !runNameShape.MatchString(filepath.Base(dir)) {
+		return fmt.Errorf("the saved VM's vsock socket %q is not under a daemon's runtime directory", vsockSocket)
 	}
 	if landlockPath != filepath.Join(dir, outboxName) {
 		return fmt.Errorf("the saved VM's Landlock rule names %q, not its own outbox", landlockPath)

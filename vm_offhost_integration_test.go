@@ -107,12 +107,22 @@ func startOffHostDaemon(t *testing.T, name string, config vm.Config, objects *s3
 	d.service = offhost.NewService(d.store, driver.Transfer(), offhost.Config{Daemon: name, MaxChain: offhost.DefaultMaxChain}, log)
 	d.manager = run.NewManager(driver, log)
 	d.manager.SandboxUser = ""
+	if config.MemorySnapshots {
+		// What serve does for a driver that keeps memory images.
+		d.manager.MemoryImages = driver
+	}
 	d.manager.OffHost = d.service
 	if mutate != nil {
 		mutate(d.manager)
 	}
 	if _, err := d.manager.LoadState(context.Background(), t.TempDir()); err != nil {
 		t.Fatalf("%s: load state: %v", name, err)
+	}
+	if config.MemorySnapshots {
+		// And serves no run before its images match the registry.
+		if _, err := d.manager.ReconcileMemoryImages(context.Background()); err != nil {
+			t.Fatalf("%s: reconcile memory images: %v", name, err)
+		}
 	}
 	return d
 }

@@ -437,3 +437,47 @@ func imageModes(t *testing.T, h *remoteHost, id string) sealedModes {
 	}
 	return out
 }
+
+// A run stopped with its memory on host-a, resumed, changed and stopped
+// again on host-b comes back on host-a from host-b's memory: never from
+// host-a's older image of it, which would undo what was done on host-b.
+// (TestAMemoryImageIsNotResumedAfterTheRunMovedHosts is this with the
+// two hosts of different classes, where nothing but the disk can be
+// resumed.)
+func TestR1ARunComesBackToItsFirstHostFromTheSecondHostsMemory(t *testing.T) {
+	bucket := offhosttest.NewMemory()
+	a := newHost(t, bucket, "host-a", nil)
+	b := newHost(t, bucket, "host-b", nil)
+	keepMemory(t, a)
+	keepMemory(t, b)
+
+	created := a.startRun(t, []byte("old"))
+	a.stop(t, created.ID)
+	older := memoryView(t, a.manager, created.ID).Image
+
+	resumedB, err := b.manager.Resume(bg, created.ID, 0)
+	must(t, err)
+	if resumedB.ResumedFrom != run.ResumedFromMemory {
+		t.Fatalf("host-b resumed from %q, want %q", resumedB.ResumedFrom, run.ResumedFromMemory)
+	}
+	b.write(t, created.ID, []byte("new"))
+	stoppedB := b.stop(t, created.ID)
+	if stoppedB.Remote == nil || stoppedB.Remote.MemorySnapshot == "" {
+		t.Fatalf("host-b's stop uploaded no memory image: %+v", stoppedB.Remote)
+	}
+
+	resumedA, err := a.manager.Resume(bg, created.ID, 0)
+	if err != nil {
+		t.Fatalf("host-a resume: %v", err)
+	}
+	if resumedA.ResumedFrom != run.ResumedFromMemory {
+		t.Fatalf("host-a resumed from %q, want %q (host-b's image, of the same class)", resumedA.ResumedFrom, run.ResumedFromMemory)
+	}
+	if got := a.read(t, created.ID); !bytes.Equal(got, []byte("new")) {
+		t.Fatalf("host-a resumed %q: its older memory, not host-b's later stop (\"new\")", got)
+	}
+	if a.zfs.has(t, imageDataset(older)) {
+		t.Fatalf("host-a still keeps its older image %s of a run that moved", older)
+	}
+	must(t, a.manager.Destroy(bg, created.ID))
+}

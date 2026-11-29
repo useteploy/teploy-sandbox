@@ -42,16 +42,23 @@ const keeperPID = "/work/keeper.pid"
 
 // keeperStart starts the keeper: a process whose environment holds a
 // secret that nothing writes to any disk. The script writes its own pid
-// and becomes the process (exec), so the pid file names it.
+// and becomes the process (exec), so the pid file names it. What is
+// waited for is the secret in that process's environment, not the pid
+// file: the file is written before the exec, and on a slow host under
+// load the exec was still to come when a wait on the file alone ended.
 const keeperStart = `rm -f ` + keeperPID + `
 printf '#!/bin/sh\necho $$ > ` + keeperPID + `\nexec env KEEPER_SECRET=$(head -c 18 /dev/urandom | base64) sleep 86400\n' > /work/keeper.sh; chmod +x /work/keeper.sh
 setsid nohup sh /work/keeper.sh >/dev/null 2>&1 &
-for i in $(seq 1 50); do [ -s ` + keeperPID + ` ] && break; sleep 0.1; done
+for i in $(seq 1 100); do ` + keeperHolds + ` && break; sleep 0.1; done
 `
+
+// keeperHolds is true once the process the pid file names holds the
+// secret in its environment.
+const keeperHolds = `p="$(cat ` + keeperPID + ` 2>/dev/null)" && [ -n "$p" ] && tr "\000" "\n" < "/proc/$p/environ" 2>/dev/null | grep -q "^KEEPER_SECRET="`
 
 // keeperAlive prints keeper-alive when the guest runs the keeper it was
 // started with: the process whose environment holds the secret.
-const keeperAlive = `p="$(cat ` + keeperPID + ` 2>/dev/null)" && [ -n "$p" ] && tr "\000" "\n" < "/proc/$p/environ" 2>/dev/null | grep -q "^KEEPER_SECRET=" && echo keeper-alive
+const keeperAlive = keeperHolds + ` && echo keeper-alive
 `
 
 // keeperSecret is the secret the keeper holds, from its environment.

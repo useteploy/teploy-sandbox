@@ -217,6 +217,16 @@ func (m *Manager) publishHeld(ctx context.Context, id string) error {
 			}
 		}
 		generation, key, reason, accepted, err = m.advanceStopped(ctx, id, generation, snapshot, memSnapID, payload, key, tenant)
+		if accepted != nil {
+			// The record that stands is one this publish did not write:
+			// its word on the memory is the registry's, not this attempt's.
+			// Else the registry would name an image the record does not
+			// (one collection then takes), or miss one it does.
+			memSnapID, remoteMem = accepted.MemorySnapshot, nil
+			if named := recordMemoryOf(accepted.Payload); named != nil && named.ID == memSnapID {
+				remoteMem = named
+			}
+		}
 	}
 	if err == nil {
 		// Named by its record now. Whole, still, with all it builds on?
@@ -417,6 +427,19 @@ func (m *Manager) advanceStopped(ctx context.Context, id string, generation uint
 			return generation, key, fmt.Sprintf("daemon %s wrote generation %d (%s)", latest.Owner, latest.Generation, latest.State), nil, err
 		}
 	}
+}
+
+// recordMemoryOf is the memory image a record's sealed payload names,
+// when it names a usable one.
+func recordMemoryOf(payload []byte) *RemoteMemoryMeta {
+	if len(payload) == 0 {
+		return nil
+	}
+	var stored stateRun
+	if err := json.Unmarshal(payload, &stored); err != nil || stored.RemoteMemory == nil || !validRemoteMemoryMeta(*stored.RemoteMemory) {
+		return nil
+	}
+	return cloneRemoteMemoryMeta(stored.RemoteMemory)
 }
 
 // publishPending retries every stopped run that is not durable yet.

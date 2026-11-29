@@ -47,6 +47,12 @@ func (m *Manager) memoryCheckpointMin() time.Duration {
 	return DefaultMemoryCheckpointMin
 }
 
+// memoryTransferTimeout bounds one memory image's upload or download: a
+// quarter of a publish's deadline, and never under a second.
+func (m *Manager) memoryTransferTimeout() time.Duration {
+	return max(m.publishTimeout()/4, time.Second)
+}
+
 // uploadMemoryImage streams a sealed local memory image into off-host storage
 // as PurposeMemory paired with diskRef/diskID. Always best-effort for callers
 // on the stop path: a failure here never fails disk durability.
@@ -56,6 +62,11 @@ func (m *Manager) uploadMemoryImage(ctx context.Context, runID, diskRef, diskID,
 	if rmk == nil || ohm == nil || local == nil {
 		return nil, nil
 	}
+	// Its own budget, a quarter of a publish's: a memory upload that
+	// fails, hangs or runs out of time costs a stop its memory, never its
+	// record, which keeps the rest of the publish's deadline.
+	ctx, cancelBudget := context.WithTimeout(ctx, m.memoryTransferTimeout())
+	defer cancelBudget()
 	release, err := m.transferSlot(ctx, true)
 	if err != nil {
 		return nil, err
@@ -136,7 +147,9 @@ func (m *Manager) fetchRemoteMemory(ctx context.Context, runID string, current *
 	}
 	defer release()
 
-	fetchCtx, cancel := context.WithTimeout(ctx, m.publishTimeout())
+	// Bounded like an upload: a resume held by a hung download could boot
+	// from the disk at once.
+	fetchCtx, cancel := context.WithTimeout(ctx, m.memoryTransferTimeout())
 	defer cancel()
 	pr, pw := io.Pipe()
 	dlErrCh := make(chan error, 1)

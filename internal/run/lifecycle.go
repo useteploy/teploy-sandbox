@@ -231,7 +231,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 	live.remoteMemory = nil
 	prevCpMem := live.checkpointMemory
 	live.checkpointMemory = nil
-	live.lastMemoryCheckpointAt = time.Time{}
+	live.lastMemoryCheckpointAt, live.lastMemoryCheckpointFailed = time.Time{}, false
 	live.paused = stillPaused
 	live.resumedFrom = ""
 	live.lastCheckpoint = nil
@@ -710,7 +710,7 @@ func (m *Manager) ResumeWith(ctx context.Context, id string, req ResumeRequest) 
 	// no image for this run booted it from its disk like any other.
 	live.memory, live.memoryNote = nil, nil
 	live.remoteMemory = nil
-	live.lastMemoryCheckpointAt = time.Time{}
+	live.lastMemoryCheckpointAt, live.lastMemoryCheckpointFailed = time.Time{}, false
 	live.paused = false
 	live.pausedEvicted = false
 	if resumedPaused {

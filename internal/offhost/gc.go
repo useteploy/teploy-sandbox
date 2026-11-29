@@ -569,7 +569,7 @@ func (s *Store) Collect(ctx context.Context, grace time.Duration) (CollectStats,
 		if m.purpose != PurposeMemory {
 			continue
 		}
-		if recDisk, ok := liveMemory[id]; ok && m.diskSnapshot != "" && recDisk == m.diskSnapshot && needed[m.diskSnapshot] {
+		if recDisk, ok := liveMemory[id]; ok && m.diskSnapshot != "" && recDisk == m.diskSnapshot {
 			needed[id] = true
 		}
 	}

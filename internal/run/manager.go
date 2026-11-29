@@ -259,9 +259,13 @@ type Run struct {
 	// stop, or destroy.
 	checkpointMemory       *MemoryImage
 	lastMemoryCheckpointAt time.Time
-	resumedFrom            string
-	paused                 bool
-	pausedEvicted          bool
+	// lastMemoryCheckpointFailed: the last explicit memory checkpoint
+	// charged the rate limit and then failed, so the next is allowed
+	// after a tenth of the window and not the whole of it.
+	lastMemoryCheckpointFailed bool
+	resumedFrom                string
+	paused                     bool
+	pausedEvicted              bool
 	// forkView is how this run was made, when it is a fork's child made
 	// by a driver that keeps memory images (fork_memory.go). Guarded by
 	// Manager.mu, set before the run is registered and never mutated.

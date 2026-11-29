@@ -10,7 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -920,7 +924,8 @@ func TestARetriedRekeyOfAMemoryImageMovesTheRecordLeftBehind(t *testing.T) {
 // A bulk pass by key ID finishes a record its earlier pass left under the
 // old key after both of the stop's objects had moved (a pass cut short
 // before the record was written): nothing under that key is selected any
-// more, so the record itself is what the pass goes by.
+// more, so the record itself is what the pass goes by. It moves onto the
+// key its objects already share; they are not transcoded again.
 func TestABulkRekeyByKeysFinishesARecordLeftUnderTheOldKey(t *testing.T) {
 	r := newKeyRig(t)
 	k1, err := r.src.Mint("acme", revRun)
@@ -941,6 +946,7 @@ func TestABulkRekeyByKeysFinishesARecordLeftUnderTheOldKey(t *testing.T) {
 	if record := r.record(t, revRun); record.KID != k1.KID || r.kid(t, revDisk) == k1.KID || r.kid(t, revMem) == k1.KID {
 		t.Fatalf("after the cut-short pass: disk %s, image %s, record %s (old key %s)", r.kid(t, revDisk), r.kid(t, revMem), record.KID, k1.KID)
 	}
+	disk, image := r.kid(t, revDisk), r.kid(t, revMem)
 	stats, err := r.store.RekeyBulk(r.ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
 	if err != nil {
 		t.Fatalf("RekeyBulk: %v", err)
@@ -948,6 +954,10 @@ func TestABulkRekeyByKeysFinishesARecordLeftUnderTheOldKey(t *testing.T) {
 	record := r.record(t, revRun)
 	if stats.OldKeysRemaining != 0 || record.KID == k1.KID || record.KID != r.kid(t, revDisk) || record.KID != r.kid(t, revMem) {
 		t.Fatalf("after the bulk pass: %+v; record %s, disk %s, image %s", stats, record.KID, r.kid(t, revDisk), r.kid(t, revMem))
+	}
+	if r.kid(t, revDisk) != disk || r.kid(t, revMem) != image {
+		t.Fatalf("the stop's objects, already off the old key, were transcoded again to move the record: disk %s -> %s, image %s -> %s",
+			disk, r.kid(t, revDisk), image, r.kid(t, revMem))
 	}
 }
 
@@ -1220,5 +1230,733 @@ func TestTwoRekeysOfOneStopsHalvesAskedForAtOnceBothEnd(t *testing.T) {
 	record := r.record(t, revRun)
 	if record.KID == k1.KID || record.KID != r.kid(t, revDisk) || record.KID != r.kid(t, revMem) {
 		t.Fatalf("after twenty rounds: record %s, disk %s, image %s (was %s)", record.KID, r.kid(t, revDisk), r.kid(t, revMem), k1.KID)
+	}
+}
+
+// A bulk pass by key ID reaches a record running on another host three
+// ways (the stop's disk snapshot, its memory image, and the record
+// itself, left under the old key once its objects moved). One record is
+// counted once, and a later pass does not transcode the stop's objects
+// again for as long as the run runs elsewhere.
+func TestABulkPassCountsARunningRecordOnce(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	if err := r.store.AdvanceV2(r.ctx, Record{
+		Run: revRun, Generation: 2, State: RecordRunning, Tenant: "acme",
+		Snapshot: revDisk, MemorySnapshot: revMem, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-b", false); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := r.store.RekeyBulk(r.ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.OldKeysRemaining != 1 || stats.RecordsRewritten != 0 {
+		t.Fatalf("the first pass: %+v", stats)
+	}
+	if record := r.record(t, revRun); record.KID != k1.KID || record.State != RecordRunning {
+		t.Fatalf("the running record was rewritten: %+v", record)
+	}
+	disk, image := r.kid(t, revDisk), r.kid(t, revMem)
+	stats, err = r.store.RekeyBulk(r.ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.OldKeysRemaining != 1 || stats.Rekeyed != 0 {
+		t.Fatalf("the second pass: %+v", stats)
+	}
+	if r.kid(t, revDisk) != disk || r.kid(t, revMem) != image {
+		t.Fatalf("the second pass transcoded the stop's objects again: disk %s -> %s, image %s -> %s", disk, r.kid(t, revDisk), image, r.kid(t, revMem))
+	}
+}
+
+// An image that cannot be used counts once in a bulk pass, whichever of
+// the stop's halves says so, and once on the next. Asked for by the single
+// route, a disk snapshot already under the key answers as it did before it
+// moved: the image is still left, and still counted.
+func TestABulkPassCountsAnUnusableImageOnce(t *testing.T) {
+	for name, ids := range map[string][2]string{
+		"the disk snapshot visited first": {revDisk, revMem},
+		"the image visited first":         {"01jrevrdsk0000000000000002", "01jrevrdsk0000000000000001"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newKeyRig(t)
+			diskID, memID := ids[0], ids[1]
+			k1, err := r.src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k1.Zero()
+			uploaded := memoryStop(t, r.store, &k1, revRun, diskID, memID, "memory")
+			if err := r.objs.Delete(r.ctx, r.store.chunkKey(memID, uploaded.Attempt, 0)); err != nil {
+				t.Fatal(err)
+			}
+			for pass := 1; pass <= 2; pass++ {
+				stats, err := r.store.RekeyBulk(r.ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stats.OldKeysRemaining != 1 || stats.Unusable != 1 {
+					t.Fatalf("pass %d: %+v", pass, stats)
+				}
+			}
+		})
+	}
+	t.Run("the disk snapshot asked for twice", func(t *testing.T) {
+		r := newKeyRig(t)
+		k1, err := r.src.Mint("acme", revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k1.Zero()
+		k2, err := r.src.Mint("acme", revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer k2.Zero()
+		uploaded := memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+		if err := r.objs.Delete(r.ctx, r.store.chunkKey(revMem, uploaded.Attempt, 0)); err != nil {
+			t.Fatal(err)
+		}
+		asked := RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour}
+		for pass := 1; pass <= 2; pass++ {
+			res, err := r.store.RekeySnapshot(r.ctx, asked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Status != RekeyPending || res.OldKeysRemaining != 1 || !res.Unusable || res.Pair != revMem || res.RecordRemaining != 0 {
+				t.Fatalf("the %d. ask: %+v", pass, res)
+			}
+			if r.kid(t, revDisk) != k2.KID || r.kid(t, revMem) != k1.KID || r.record(t, revRun).KID != k2.KID {
+				t.Fatalf("the %d. ask: disk %s, image %s, record %s", pass, r.kid(t, revDisk), r.kid(t, revMem), r.record(t, revRun).KID)
+			}
+		}
+	})
+}
+
+// A chunk missing as a pass read a pair may be the work of another re-key,
+// which moved it and deleted the attempt that was being read. That is
+// told apart from an image that cannot be used: the sound image is moved
+// from where it now stands, and the three end under one key. (Two hosts
+// of one fleet, each re-keying the stop with its own key.)
+func TestAPairMovedByAnotherReKeyAsItWasReadIsMovedFromWhereItStands(t *testing.T) {
+	ctx := context.Background()
+	objs := offhosttest.NewMemory()
+	hostA, fmk, src := newCustodyMemoryStore(t, objs)
+	faulty := offhosttest.NewFaulty(objs)
+	hostB := NewStore(faulty, "fleet", fmk, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	hostB.ChunkBytes, hostB.Parallel = 4096, 2
+	hostB.conditional, hostB.conditionalPutMatch, hostB.conditionalDeleteMatch = true, true, true
+	hostB.SetKeySource(src)
+
+	k1, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	kA, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kA.Zero()
+	kB, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kB.Zero()
+	memory := "memory-that-is-whole-throughout"
+	uploaded := memoryStop(t, hostA, &k1, revRun, revDisk, revMem, memory)
+
+	// Host B has read the image's manifest; then host A moves the image
+	// and is cut short before the disk snapshot.
+	cut := errors.New("host A cut short after the image moved")
+	var once sync.Once
+	firstChunk := hostB.chunkKey(revMem, uploaded.Attempt, 0)
+	faulty.Set(func(f *offhosttest.Faulty) {
+		f.GetErr = func(key string) error {
+			if key != firstChunk {
+				return nil
+			}
+			once.Do(func() {
+				_, err := hostA.RekeySnapshot(ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &kA, Grace: time.Hour, StepHook: func(step int) error {
+					if step == 2 {
+						return cut
+					}
+					return nil
+				}})
+				if !errors.Is(err, cut) {
+					t.Errorf("host A's pass: %v", err)
+				}
+			})
+			return nil
+		}
+	})
+	res, err := hostB.RekeySnapshot(ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &kB, Grace: time.Hour})
+	if err != nil {
+		t.Fatalf("host B's pass: %v", err)
+	}
+	if res.OldKeysRemaining != 0 {
+		t.Fatalf("host B answered %+v", res)
+	}
+	kid := func(id string) string {
+		manifest, _, err := hostA.Manifest(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return manifest.KID
+	}
+	record, _, err := hostA.LatestPublic(ctx, revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kid(revDisk) != kB.KID || kid(revMem) != kB.KID || record.KID != kB.KID {
+		t.Fatalf("disk %s, image %s, record %s: the three were to end under host B's key %s", kid(revDisk), kid(revMem), record.KID, kB.KID)
+	}
+	// The resume the record leads gets the image.
+	svc := NewService(hostA, newPool(), Config{Daemon: "host-a"}, quiet())
+	var got bytes.Buffer
+	if err := svc.DownloadMemory(ctx, run.DownloadMemoryRequest{
+		ID: revMem, Run: revRun, DiskID: revDisk, Tenant: "acme",
+		ExpectKID: record.KID, ExpectStreamSHA256: uploaded.StreamSHA256,
+	}, &got); err != nil || got.String() != memory {
+		t.Fatalf("the resume the record leads: %v, %q", err, got.String())
+	}
+}
+
+// A run written without key custody, with a memory image, migrates whole
+// under one key: the bulk pass, and each single route, on a daemon that
+// has legacy read on and on one that has not (the request's Legacy is
+// what allows the pair to be read).
+func TestALegacyRunWithAMemoryImageMigratesWhole(t *testing.T) {
+	const tenant = "acme"
+	setup := func(t *testing.T, marked bool) (*Store, *offhosttest.Memory) {
+		ctx := context.Background()
+		objs := offhosttest.NewMemory()
+		store, fmk, _ := newCustodyMemoryStore(t, objs)
+		v1 := NewStore(objs, "fleet", fmk, quiet())
+		v1.ChunkBytes = 4096
+		key, err := fmk.NewKey(revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v1.Upload(ctx, Manifest{ID: revDisk, Purpose: PurposeStop, Run: revRun, GUID: "42"}, key, strings.NewReader("disk-contents")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v1.Upload(ctx, Manifest{ID: revMem, Purpose: PurposeMemory, Run: revRun, DiskSnapshot: revDisk, GUID: "42"}, key, strings.NewReader("v1-memory")); err != nil {
+			t.Fatal(err)
+		}
+		if err := v1.Advance(ctx, Record{
+			Run: revRun, Generation: 1, State: RecordStopped, Snapshot: revDisk, MemorySnapshot: revMem,
+			Payload: json.RawMessage(`{"id":"` + revRun + `","state":"stopped"}`),
+		}, key, "host-a", false); err != nil {
+			t.Fatal(err)
+		}
+		if marked {
+			store.SetLegacyRuns(map[string]bool{revRun: true})
+			store.SetLegacyRead(true)
+		}
+		return store, objs
+	}
+	version := func(t *testing.T, objs *offhosttest.Memory, key string) int {
+		v, err := InspectEnvelopeVersion(objs.Raw(key))
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		return v
+	}
+	whole := func(t *testing.T, store *Store, objs *offhosttest.Memory) bool {
+		dv, mv := version(t, objs, store.manifestKey(revDisk)), version(t, objs, store.manifestKey(revMem))
+		gen, err := store.newest(context.Background(), revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rv := version(t, objs, store.recordKey(revRun, gen))
+		if dv != EnvelopeVersionV2 || mv != EnvelopeVersionV2 || rv != EnvelopeVersionV2 {
+			return false
+		}
+		disk, _, _ := store.Manifest(context.Background(), revDisk)
+		image, _, _ := store.Manifest(context.Background(), revMem)
+		record, _, err := store.LatestPublic(context.Background(), revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return disk.KID == image.KID && record.KID == disk.KID && record.MemorySnapshot == revMem && record.Tenant == tenant
+	}
+	for name, marked := range map[string]bool{"run marked legacy": true, "run not marked": false} {
+		t.Run("bulk, "+name, func(t *testing.T) {
+			store, objs := setup(t, marked)
+			stats, err := store.RekeyBulk(context.Background(), RekeyBulkOptions{Legacy: true, Tenants: map[string]string{revRun: tenant}, Grace: time.Hour})
+			if err != nil {
+				t.Fatalf("RekeyBulk: %v", err)
+			}
+			if !whole(t, store, objs) || stats.OldKeysRemaining != 0 || stats.LegacyRemaining != 0 {
+				t.Fatalf("the migration of one sound legacy stop: whole %t, %+v", whole(t, store, objs), stats)
+			}
+		})
+		for _, asked := range []struct {
+			name string
+			id   string
+		}{{"the disk snapshot", revDisk}, {"the memory image", revMem}} {
+			t.Run("single, asked for "+asked.name+", "+name, func(t *testing.T) {
+				store, objs := setup(t, marked)
+				res, err := store.RekeySnapshot(context.Background(), RekeySnapshotRequest{ID: asked.id, Tenant: tenant, Legacy: true, Grace: time.Hour})
+				if err != nil {
+					t.Fatalf("RekeySnapshot: %v", err)
+				}
+				if !whole(t, store, objs) || res.OldKeysRemaining != 0 {
+					t.Fatalf("whole %t, answered %+v", whole(t, store, objs), res)
+				}
+			})
+		}
+	}
+}
+
+// A record under an old key ID, forged for a run that does not exist and
+// naming another run's snapshot, moves nothing: nothing of another run's
+// is passed over for it, and the record alone is counted.
+func TestAForgedLaggingRecordOverAnothersSnapshotMovesNothing(t *testing.T) {
+	const forgedRun = "01JREVRFRG0000000000000001"
+	for name, tenant := range map[string]string{"the victim's tenant": "acme", "another tenant": "evil"} {
+		t.Run(name, func(t *testing.T) {
+			r := newKeyRig(t)
+			victim, err := r.src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer victim.Zero()
+			if _, err := r.store.UploadV2(r.ctx, Manifest{ID: revDisk, Purpose: PurposeStop, Run: revRun, Tenant: "acme", GUID: "42"}, &victim, strings.NewReader("disk")); err != nil {
+				t.Fatal(err)
+			}
+			before := r.objs.Raw(r.store.manifestKey(revDisk))
+			old, err := r.src.Mint(tenant, forgedRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Zero()
+			if err := r.store.AdvanceV2(r.ctx, Record{
+				Run: forgedRun, Generation: 1, State: RecordStopped, Tenant: tenant,
+				Snapshot: revDisk, Payload: json.RawMessage(`{"id":"` + forgedRun + `"}`),
+			}, &old, "host-x", false); err != nil {
+				t.Fatalf("the forged record: %v", err)
+			}
+			stats, err := r.store.RekeyBulk(r.ctx, RekeyBulkOptions{KIDs: []string{old.KID}, Grace: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, r.objs.Raw(r.store.manifestKey(revDisk))) {
+				t.Error("the victim's snapshot was rewritten by a pass led by a forged record")
+			}
+			// Exactly one object stands under the old key: the record.
+			if stats.OldKeysRemaining != 1 || len(stats.Reasons) != 1 || !strings.HasPrefix(stats.Reasons[0], "record of "+forgedRun+":") {
+				t.Fatalf("a forged record under the old key ID: %+v", stats)
+			}
+		})
+	}
+}
+
+// A record left under the old key by a pass cut short before it, in
+// pushed mode. A host that holds only the old key counts it, moves
+// nothing, and asks for the key its objects are under; given that key, it
+// finishes. A host that holds that key finishes it with no key given,
+// from what was pushed to it. Nothing already under the key is transcoded
+// again.
+func TestALaggingRecordInPushedModeMovesWithTheKeyItsObjectsAreUnder(t *testing.T) {
+	ctx := context.Background()
+	cut := errors.New("cut")
+	type rig struct {
+		local  *Store
+		pushed *Store
+		k1, k2 HoldKey
+		kid    func(string) string
+	}
+	// start leaves a stop whose two objects are under k2 and whose record
+	// is under k1, on a host holding what held says.
+	start := func(t *testing.T, held func(k1, k2 HoldKey) []HoldKey) rig {
+		objs := offhosttest.NewMemory()
+		local, fmk, src := newCustodyMemoryStore(t, objs)
+		k1, err := src.Mint("acme", revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(k1.Zero)
+		k2, err := src.Mint("acme", revRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(k2.Zero)
+		memoryStop(t, local, &k1, revRun, revDisk, revMem, "memory")
+		pushed := custodyStore(t, objs, fmk, pushedSource(t, held(k1, k2)...), true)
+		if _, err := pushed.RekeySnapshot(ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour, StepHook: func(step int) error {
+			if step == 7 {
+				return cut
+			}
+			return nil
+		}}); !errors.Is(err, cut) {
+			t.Fatal(err)
+		}
+		if record, _, err := local.LatestPublic(ctx, revRun); err != nil || record.KID != k1.KID {
+			t.Fatalf("after the pass cut short before the record: %v, %+v", err, record)
+		}
+		return rig{local: local, pushed: pushed, k1: k1, k2: k2, kid: func(id string) string {
+			manifest, _, err := local.Manifest(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return manifest.KID
+		}}
+	}
+	byKeys := func(r rig) RekeyBulkOptions {
+		return RekeyBulkOptions{KIDs: []string{r.k1.KID}, Grace: time.Hour}
+	}
+	under := func(t *testing.T, r rig, key HoldKey) {
+		t.Helper()
+		record, _, err := r.local.LatestPublic(ctx, revRun)
+		if err != nil {
+			t.Fatalf("the record of %s: %v", revRun, err)
+		}
+		if record.KID != key.KID {
+			t.Fatalf("the record is under %s, not %s", record.KID, key.KID)
+		}
+	}
+	t.Run("the host holds only the old key", func(t *testing.T) {
+		r := start(t, func(k1, _ HoldKey) []HoldKey { return []HoldKey{k1} })
+		disk, image := r.kid(revDisk), r.kid(revMem)
+		stats, err := r.pushed.RekeyBulk(ctx, byKeys(r))
+		var nk *NeedKeyError
+		if !errors.As(err, &nk) || len(nk.Missing) != 1 || nk.Missing[0].KID != r.k2.KID {
+			t.Fatalf("given nothing but the old key: %v, %+v", err, stats)
+		}
+		if stats.OldKeysRemaining != 1 || stats.RecordsRewritten != 0 {
+			t.Fatalf("given nothing but the old key, one record is left and nothing else is: %+v", stats)
+		}
+		under(t, r, r.k1)
+		if r.kid(revDisk) != disk || r.kid(revMem) != image {
+			t.Fatal("the stop's objects were transcoded to move the record")
+		}
+		// Given the key its objects are under, it finishes.
+		given := byKeys(r)
+		given.NewKeys = map[string]HoldKey{revRun: r.k2}
+		stats, err = r.pushed.RekeyBulk(ctx, given)
+		if err != nil || stats.OldKeysRemaining != 0 || stats.RecordsRewritten != 1 {
+			t.Fatalf("with the key: %v, %+v", err, stats)
+		}
+		under(t, r, r.k2)
+		if r.kid(revDisk) != disk || r.kid(revMem) != image {
+			t.Fatal("the stop's objects were transcoded to move the record")
+		}
+	})
+	t.Run("the host holds the key its objects are under, and the pass is given none", func(t *testing.T) {
+		r := start(t, func(k1, k2 HoldKey) []HoldKey { return []HoldKey{k1, k2} })
+		disk, image := r.kid(revDisk), r.kid(revMem)
+		stats, err := r.pushed.RekeyBulk(ctx, byKeys(r))
+		if err != nil || stats.OldKeysRemaining != 0 || stats.RecordsRewritten != 1 || stats.Rekeyed != 0 {
+			t.Fatalf("a host that holds the key its objects are under finishes the record: %v, %+v", err, stats)
+		}
+		under(t, r, r.k2)
+		if r.kid(revDisk) != disk || r.kid(revMem) != image {
+			t.Fatal("the stop's objects were transcoded again to move the record")
+		}
+		stats, err = r.pushed.RekeyBulk(ctx, byKeys(r))
+		if err != nil || stats.OldKeysRemaining != 0 || stats.RecordsRewritten != 0 {
+			t.Fatalf("with nothing left under the old key: %v, %+v", err, stats)
+		}
+	})
+}
+
+// The other half of a stop found after the pass took its locks (the pass
+// could not tell of it before) is not transcoded under a lock the pass
+// does not hold: held by another pass, it is left to that one.
+func TestAPairHeldByAnotherPassIsLeftToIt(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	k2, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	manifest, err := r.store.manifestForRekey(r.ctx, revDisk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := r.store.lockRekey(revMem)
+	defer unlock()
+	pair, other, remaining, reason, err := r.store.movePair(r.ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour}, manifest, revDisk, "acme", &k2, false, "")
+	if err != nil || pair != pairPending || other != revMem || remaining != 1 || !strings.Contains(reason, "another pass") {
+		t.Fatalf("the pair held by another pass: %d, %q, %d, %q, %v", pair, other, remaining, reason, err)
+	}
+	if r.kid(t, revMem) != k1.KID {
+		t.Fatal("the image was moved without its lock")
+	}
+}
+
+// The sort in lockRekeyPair. Each pass is held between the lock it takes
+// first and the one it takes second, so that each is sure to hold one of
+// the pair when it wants the other. Locked in one order, the second pass
+// waits at its first lock for the object the first holds, and there is
+// nothing to meet: both end. Locked each in the order it was asked for,
+// the two meet, and each waits for the other for ever.
+func TestTwoPassesAskedForOppositeHalvesMeetBetweenTheirLocksAndBothEnd(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	t.Cleanup(func() { rekeyBetweenLocks = nil })
+	for round := 1; round <= 5; round++ {
+		var between atomic.Int32
+		meeting := make(chan struct{})
+		var meet sync.Once
+		rekeyBetweenLocks = func() {
+			if between.Add(1) == 2 {
+				meet.Do(func() { close(meeting) })
+			}
+			select {
+			case <-meeting:
+			case <-time.After(300 * time.Millisecond):
+				// The other pass is waiting for the lock this one holds.
+			}
+		}
+		done := make(chan error, 2)
+		go func() {
+			_, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revDisk, Grace: time.Hour})
+			done <- err
+		}()
+		go func() {
+			_, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revMem, Grace: time.Hour})
+			done <- err
+		}()
+		for range 2 {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("round %d: one of the two re-keys: %v", round, err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("round %d: two passes, each holding one of the pair and wanting the other, did not return", round)
+			}
+		}
+	}
+	record := r.record(t, revRun)
+	if record.KID == k1.KID || record.KID != r.kid(t, revDisk) || record.KID != r.kid(t, revMem) {
+		t.Fatalf("after five rounds: record %s, disk %s, image %s (was %s)", record.KID, r.kid(t, revDisk), r.kid(t, revMem), k1.KID)
+	}
+}
+
+// Collection keeps a memory image, past any grace, while the run's newest
+// record names it beside the disk snapshot it pairs with: an image and
+// its disk, both aged, both kept.
+func TestCollectionKeepsAMemoryImageWhileTheRecordNamesItBesideItsDisk(t *testing.T) {
+	r := newKeyRig(t)
+	clock := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	r.store.now = func() time.Time { return clock }
+	r.objs.Now = func() time.Time { return clock }
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	for range 3 {
+		clock = clock.Add(2 * time.Hour)
+		if _, err := r.store.Collect(r.ctx, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{revDisk, revMem} {
+		if there, _ := r.store.HasSnapshot(r.ctx, id); !there {
+			t.Fatalf("%s, which the run's record names, was collected", id)
+		}
+	}
+}
+
+// A bulk pass for one tenant leaves another tenant's lagging record where
+// it is, as it leaves that tenant's snapshots. A pass for all finishes it.
+func TestABulkPassForOneTenantLeavesAnothersLaggingRecordAlone(t *testing.T) {
+	ctx := context.Background()
+	r := newKeyRig(t)
+	type stop struct{ run, disk, mem string }
+	stops := map[string]stop{
+		"acme":  {revRun, revDisk, revMem},
+		"other": {"01JREVR0000000000000000002", "01jrevrdsk0000000000000002", "01jrevrmem0000000000000002"},
+	}
+	oldKeys, newKeys := map[string]HoldKey{}, map[string]HoldKey{}
+	var kids []string
+	cut := errors.New("cut")
+	for tenant, s := range stops {
+		k1, err := r.src.Mint(tenant, s.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(k1.Zero)
+		k2, err := r.src.Mint(tenant, s.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(k2.Zero)
+		memoryStop(t, r.store, &k1, s.run, s.disk, s.mem, "memory")
+		// Both objects move; the pass is cut short before the record.
+		if _, err := r.store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: s.disk, NewHold: &k2, Grace: time.Hour, StepHook: func(step int) error {
+			if step == 7 {
+				return cut
+			}
+			return nil
+		}}); !errors.Is(err, cut) {
+			t.Fatal(err)
+		}
+		oldKeys[tenant], newKeys[tenant] = k1, k2
+		kids = append(kids, k1.KID)
+	}
+	recordKID := func(tenant string) string {
+		record, _, err := r.store.LatestPublic(ctx, stops[tenant].run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record.KID
+	}
+	stats, err := r.store.RekeyBulk(ctx, RekeyBulkOptions{KIDs: kids, Tenant: "acme", Grace: time.Hour})
+	if err != nil || stats.RecordsRewritten != 1 || stats.OldKeysRemaining != 0 {
+		t.Fatalf("the pass for one tenant: %v, %+v", err, stats)
+	}
+	if recordKID("acme") != newKeys["acme"].KID {
+		t.Fatalf("the tenant asked for: its record is under %s", recordKID("acme"))
+	}
+	if recordKID("other") != oldKeys["other"].KID {
+		t.Fatalf("a pass for one tenant moved another tenant's record, to %s", recordKID("other"))
+	}
+	stats, err = r.store.RekeyBulk(ctx, RekeyBulkOptions{KIDs: kids, Grace: time.Hour})
+	if err != nil || stats.RecordsRewritten != 1 || stats.OldKeysRemaining != 0 || recordKID("other") != newKeys["other"].KID {
+		t.Fatalf("the pass for all tenants: %v, %+v, record %s", err, stats, recordKID("other"))
+	}
+}
+
+// A record of a run running on another host, left under the old key once
+// its stop's objects moved, is reported by a host that holds no key that
+// would move it: counted once, nothing transcoded, and no key asked for,
+// since only the holder can move it.
+func TestARunningRecordUnderAnOldKeyIsReportedWithoutAskingForAKey(t *testing.T) {
+	ctx := context.Background()
+	objs := offhosttest.NewMemory()
+	local, fmk, src := newCustodyMemoryStore(t, objs)
+	k1, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k1.Zero)
+	k2, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k2.Zero)
+	memoryStop(t, local, &k1, revRun, revDisk, revMem, "memory")
+	cut := errors.New("cut")
+	if _, err := local.RekeySnapshot(ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour, StepHook: func(step int) error {
+		if step == 7 {
+			return cut
+		}
+		return nil
+	}}); !errors.Is(err, cut) {
+		t.Fatal(err)
+	}
+	if err := local.AdvanceV2(ctx, Record{
+		Run: revRun, Generation: 2, State: RecordRunning, Tenant: "acme",
+		Snapshot: revDisk, MemorySnapshot: revMem, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-b", false); err != nil {
+		t.Fatal(err)
+	}
+	pushed := custodyStore(t, objs, fmk, pushedSource(t), true)
+	stats, err := pushed.RekeyBulk(ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+	if err != nil || stats.OldKeysRemaining != 1 || len(stats.Reasons) != 1 || !strings.Contains(stats.Reasons[0], "running") {
+		t.Fatalf("a host holding no key of the run: %v, %+v", err, stats)
+	}
+	record, _, err := local.LatestPublic(ctx, revRun)
+	if err != nil || record.KID != k1.KID || record.State != RecordRunning {
+		t.Fatalf("the running record: %v, %+v", err, record)
+	}
+	for _, id := range []string{revDisk, revMem} {
+		manifest, _, err := local.Manifest(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifest.KID != k2.KID {
+			t.Fatalf("%s was transcoded again: under %s", id, manifest.KID)
+		}
+	}
+}
+
+// A bulk pass on a host that holds no key of a stop counts what stands
+// under the old key: the disk snapshot, the memory image, and the record
+// that names them. It asks for the one key.
+func TestABulkPassOnAHostHoldingNoKeyOfAStopCountsItsThreeObjects(t *testing.T) {
+	ctx := context.Background()
+	objs := offhosttest.NewMemory()
+	local, fmk, src := newCustodyMemoryStore(t, objs)
+	k1, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k1.Zero)
+	memoryStop(t, local, &k1, revRun, revDisk, revMem, "memory")
+	pushed := custodyStore(t, objs, fmk, pushedSource(t), true)
+	stats, err := pushed.RekeyBulk(ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+	var nk *NeedKeyError
+	if !errors.As(err, &nk) || len(nk.Missing) != 1 || nk.Missing[0].KID != k1.KID {
+		t.Fatalf("a host holding no key of the stop: %v, %+v", err, stats)
+	}
+	if stats.OldKeysRemaining != 3 || stats.Rekeyed != 0 || stats.RecordsRewritten != 0 {
+		t.Fatalf("three objects stand under the old key: %+v", stats)
+	}
+}
+
+// A chunk missing, and the manifest gone by the time it is looked at: the
+// snapshot is reported gone, as one whose manifest was never there, and
+// not as one that cannot be used.
+func TestASnapshotWhoseManifestIsGoneByTheTimeItsMissingChunkIsLookedAtIsGone(t *testing.T) {
+	ctx := context.Background()
+	objs := offhosttest.NewMemory()
+	local, fmk, src := newCustodyMemoryStore(t, objs)
+	k1, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k1.Zero)
+	k2, err := src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k2.Zero)
+	uploaded := memoryStop(t, local, &k1, revRun, revDisk, revMem, "memory")
+	faulty := offhosttest.NewFaulty(objs)
+	host := NewStore(faulty, "fleet", fmk, quiet())
+	host.ChunkBytes, host.Parallel = 4096, 2
+	host.conditional, host.conditionalPutMatch, host.conditionalDeleteMatch = true, true, true
+	host.SetKeySource(src)
+	var gone atomic.Bool
+	faulty.Set(func(f *offhosttest.Faulty) {
+		f.GetErr = func(key string) error {
+			switch {
+			case key == host.chunkKey(revMem, uploaded.Attempt, 0):
+				gone.Store(true)
+				return s3.ErrNotFound
+			case gone.Load() && key == host.manifestKey(revMem):
+				return s3.ErrNotFound
+			}
+			return nil
+		}
+	})
+	_, err = host.RekeySnapshot(ctx, RekeySnapshotRequest{ID: revMem, NewHold: &k2, Grace: time.Hour})
+	if !errors.Is(err, ErrNoSnapshot) {
+		t.Fatalf("a snapshot whose chunk is missing and whose manifest is gone by then: %v", err)
 	}
 }

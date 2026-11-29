@@ -321,7 +321,19 @@ func (s *Store) RekeySnapshot(ctx context.Context, req RekeySnapshotRequest) (Re
 					res.OldKeysRemaining += len(leftover)
 					res.Reason = "leftover upload attempt awaiting garbage collection"
 				}
+				// A stop that is under the new key already may have got
+				// there without its memory image (a pass cut short).
 				if manifest.Purpose == PurposeStop && manifest.Run != "" {
+					rem, reason, rErr := s.rekeyStopsMemory(ctx, manifest.Run, id, tenant, req.NewHold, req.Legacy, req.Grace)
+					if rErr != nil {
+						return RekeySnapshotResult{}, rErr
+					}
+					res.OldKeysRemaining += rem
+					if res.Reason == "" {
+						res.Reason = reason
+					}
+				}
+				if (manifest.Purpose == PurposeStop || manifest.Purpose == PurposeMemory) && manifest.Run != "" {
 					gen, rem, reason, rErr := s.rekeyRunStoppedRecord(ctx, manifest.Run, id, tenant, nil, req.NewHold, req.Legacy)
 					if rErr != nil {
 						return RekeySnapshotResult{}, rErr
@@ -650,12 +662,26 @@ func (s *Store) RekeySnapshot(ctx context.Context, req RekeySnapshotRequest) (Re
 		reason = "old attempt still referenced by manifest or condemned copy"
 	}
 
-	// Step 7: for a run's stop snapshot, write the record's next generation
-	// under newHold (state and owner unchanged) and delete earlier generations.
+	// Step 7: for a run's stop snapshot, its memory image moves under the
+	// same key first (a record under the new key must not name an image
+	// under the old), then the record's next generation is written under
+	// newHold (state and owner unchanged) and earlier generations deleted.
 	if err := hook(7); err != nil {
 		return RekeySnapshotResult{}, err
 	}
 	var recordGen uint64
+	if manifest.Purpose == PurposeStop && manifest.Run != "" {
+		rem, memReason, rErr := s.rekeyStopsMemory(ctx, manifest.Run, id, tenant, newHold, req.Legacy, req.Grace)
+		if rErr != nil {
+			return RekeySnapshotResult{}, rErr
+		}
+		if rem > 0 {
+			oldRemaining += rem
+			if reason == "" {
+				reason = memReason
+			}
+		}
+	}
 	if (manifest.Purpose == PurposeStop || manifest.Purpose == PurposeMemory) && manifest.Run != "" {
 		var oldHoldPtr *HoldKey
 		if hasOldHold {
@@ -785,6 +811,83 @@ func (s *Store) parentStreamSHAForMigration(ctx context.Context, parentID string
 // RecordStopped naming snapshotID and still under an old key (or v1), writes
 // generation+1 under newHold (preserving state and owner) and deletes earlier
 // generations.
+// stopsMemoryImage is the memory image the run's newest record names
+// beside its disk snapshot snapshotID, when it names one. Public sections
+// alone are read for a v2 record, so this costs no tenant key.
+func (s *Store) stopsMemoryImage(ctx context.Context, runID, snapshotID string, legacy bool) (string, error) {
+	newest, err := s.newest(ctx, runID)
+	if err != nil || newest == 0 {
+		return "", err
+	}
+	raw, err := s.objects.Get(ctx, s.recordKey(runID, newest), maxSmallObject)
+	if errors.Is(err, s3.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	version, err := InspectEnvelopeVersion(raw)
+	if err != nil {
+		return "", err
+	}
+	switch version {
+	case EnvelopeVersionV2:
+		opened, err := OpenPublicV2(s.keys, kindRecord, recordName(runID, newest), raw)
+		if err != nil {
+			return "", err
+		}
+		pub := opened.Record()
+		if pub.State == RecordDestroyed || pub.Snapshot != snapshotID || !validID(pub.MemorySnapshot) || IsBaseID(pub.MemorySnapshot) {
+			return "", nil
+		}
+		return pub.MemorySnapshot, nil
+	case envelopeVersion:
+		if !legacy {
+			return "", nil
+		}
+		doc, key, err := OpenV1IfAllowed(s.keys, kindRecord, recordName(runID, newest), raw, V1ReadPolicy{AllowLegacyRead: true})
+		if err != nil {
+			return "", err
+		}
+		clear(key.raw)
+		rec, _, err := recordOfDocument(runID, newest, doc, key)
+		if err != nil {
+			return "", err
+		}
+		if rec.State == RecordDestroyed || rec.Snapshot != snapshotID || rec.MemorySnapshot == "" {
+			return "", nil
+		}
+		return rec.MemorySnapshot, nil
+	default:
+		return "", fmt.Errorf("record %s has unsupported version %d", runID, version)
+	}
+}
+
+// rekeyStopsMemory re-keys, under newHold, the memory image the run's
+// newest record names beside the stop snapshot snapshotID. The image and
+// the disk snapshot of one stop are one unit: a holder of the old key
+// must not be left with the guest's memory because the disk and the
+// record moved on. The image's own pass moves the record after it, so
+// the caller's follow-up finds the record under the new key already.
+// remaining is what the image's pass left under the old key.
+func (s *Store) rekeyStopsMemory(ctx context.Context, runID, snapshotID, tenant string, newHold *HoldKey, legacy bool, grace time.Duration) (remaining int, reason string, err error) {
+	memory, err := s.stopsMemoryImage(ctx, runID, snapshotID, legacy)
+	if err != nil {
+		return 0, "", fmt.Errorf("rekey %s: the memory image of the same stop: %w", snapshotID, err)
+	}
+	if memory == "" {
+		return 0, "", nil
+	}
+	paired, err := s.RekeySnapshot(ctx, RekeySnapshotRequest{ID: memory, NewHold: newHold, Tenant: tenant, Legacy: legacy, Grace: grace})
+	if err != nil {
+		return 0, "", fmt.Errorf("rekey %s: the memory image %s of the same stop: %w", snapshotID, memory, err)
+	}
+	if paired.OldKeysRemaining == 0 {
+		return 0, "", nil
+	}
+	return paired.OldKeysRemaining, "memory image " + memory + ": " + paired.Reason, nil
+}
+
 func (s *Store) rekeyRunStoppedRecord(ctx context.Context, runID, snapshotID, tenant string, oldHold *HoldKey, newHold *HoldKey, legacy bool) (gen uint64, remaining int, reason string, err error) {
 	newest, err := s.newest(ctx, runID)
 	if err != nil {
@@ -1053,12 +1156,30 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 	var allNeeds []KeyNeed
 	needSeen := map[string]bool{}
 	nonKeyFailures := 0
+	// Where no key was given (local key custody mints its own), one key
+	// is minted per run, not per object: a stop's disk snapshot and its
+	// memory image, and the record naming both, end under one key. Minted
+	// per object, the record followed whichever was visited last, and a
+	// resume, expecting the record's key, refused the image.
+	minted := map[string]HoldKey{}
+	defer func() {
+		for _, key := range minted {
+			key.Zero()
+		}
+	}()
 	for _, t := range targets {
 		var newHoldPtr *HoldKey
 		if hk, ok := opts.NewKeys[t.id]; ok {
 			newHoldPtr = &hk
 		} else if hk, ok := opts.NewKeys[t.run]; ok {
 			newHoldPtr = &hk
+		} else if hk, ok := minted[t.run]; ok {
+			newHoldPtr = &hk
+		} else if hk, err := s.source().Mint(t.tenant, t.run); err == nil {
+			minted[t.run] = hk
+			newHoldPtr = &hk
+		} else if !errors.Is(err, errNotMintedHere) {
+			return stats, fmt.Errorf("rekey: mint a hold key for run %s: %w", t.run, err)
 		}
 		res, err := s.RekeySnapshot(ctx, RekeySnapshotRequest{
 			ID:      t.id,

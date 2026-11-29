@@ -921,14 +921,17 @@ func (m *Manager) rotateRunningRunKey(ctx context.Context, id string, current Ru
 				m.mu.Unlock()
 			}
 		}
+		// The memory image the record names stays named (R1): dropped here,
+		// collection would take the checkpoint's image for unreferenced.
 		writtenKey, err := m.OffHost.Advance(ctx, RemoteRecord{
-			Run:        id,
-			Generation: latest.Generation + 1,
-			State:      latest.State,
-			Snapshot:   latest.Snapshot,
-			Payload:    payload,
-			Key:        newWrapped,
-			Tenant:     tenant,
+			Run:            id,
+			Generation:     latest.Generation + 1,
+			State:          latest.State,
+			Snapshot:       latest.Snapshot,
+			MemorySnapshot: latest.MemorySnapshot,
+			Payload:        payload,
+			Key:            newWrapped,
+			Tenant:         tenant,
 		})
 		if err != nil {
 			_ = custody.DropStagedHoldKey(id, newKID)

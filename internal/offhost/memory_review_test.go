@@ -177,6 +177,16 @@ func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 		t.Fatalf("after the pending pass: disk %s, memory %s, record %s", kid(diskID), kid(memID), record.KID)
 	}
 
+	// Retried while the decision still stands: the stop is under the new
+	// key already, and the record stays under the old one.
+	res, err = store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
+	if err != nil || res.Status != RekeyPending || res.OldKeysRemaining == 0 {
+		t.Fatalf("retried with the decision still pending: %+v, %v", res, err)
+	}
+	if record, _, err = store.Latest(ctx, runID); err != nil || record.KID != k1.KID {
+		t.Fatalf("the record moved to %s while its image is still under the old key (%v)", record.KID, err)
+	}
+
 	// The decision over: the retried re-key finds the stop moved, moves
 	// the image, and the record with it.
 	if err := objs.Delete(ctx, store.condemnedKey(memID)); err != nil {
@@ -938,5 +948,34 @@ func TestABulkRekeyByKeysFinishesARecordLeftUnderTheOldKey(t *testing.T) {
 	record := r.record(t, revRun)
 	if stats.OldKeysRemaining != 0 || record.KID == k1.KID || record.KID != r.kid(t, revDisk) || record.KID != r.kid(t, revMem) {
 		t.Fatalf("after the bulk pass: %+v; record %s, disk %s, image %s", stats, record.KID, r.kid(t, revDisk), r.kid(t, revMem))
+	}
+}
+
+// A memory image asked for by itself whose disk snapshot is gone (the
+// record still names the two) moves alone: nothing of the disk is under
+// the old key to count.
+func TestRekeyingAnImageWhoseDiskSnapshotIsGone(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	k2, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	if err := r.objs.Delete(r.ctx, r.store.manifestKey(revDisk)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revMem, NewHold: &k2, Grace: time.Hour})
+	if err != nil || res.OldKeysRemaining != 0 {
+		t.Fatalf("the re-key of the image: %+v, %v", res, err)
+	}
+	record := r.record(t, revRun)
+	if r.kid(t, revMem) != k2.KID || record.KID != k2.KID {
+		t.Fatalf("image %s, record %s, want %s", r.kid(t, revMem), record.KID, k2.KID)
 	}
 }

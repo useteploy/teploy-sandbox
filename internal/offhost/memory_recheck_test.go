@@ -218,6 +218,9 @@ func TestAPendingPairHoldsTheStopAndIsCountedOnce(t *testing.T) {
 			if stats.OldKeysRemaining != 3 {
 				t.Errorf("three objects are under the old key and the bulk pass counts %d: %q", stats.OldKeysRemaining, stats.Reasons)
 			}
+			if stats.LegacyRemaining != 0 {
+				t.Errorf("all remaining objects are v2, but the bulk pass counted %d legacy objects", stats.LegacyRemaining)
+			}
 		})
 	}
 }

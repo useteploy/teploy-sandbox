@@ -1557,10 +1557,8 @@ func (s *Store) v1Record(ctx context.Context, runID string) (bool, bool) {
 // image's own and this host holds it. A bulk pass asked for such an image
 // is given it: the disk snapshot then answers "already", and is not
 // transcoded for an image that is left where it is whatever key is chosen.
-// By this rule no object is ever moved under a key. (An earlier rule took
-// "a key this pass is not retiring" for a newer one; it could not tell a
-// newer key from an older one, and moved snapshots back under retired
-// keys.)
+// Both snapshots keep their keys. The stop record can follow the disk
+// snapshot under the key it already uses.
 func (s *Store) unusableImageDiskKey(ctx context.Context, t rekeyTarget) (HoldKey, bool) {
 	image, err := s.manifestForRekey(ctx, t.id, t.v1)
 	if err != nil || image.Purpose != PurposeMemory {
@@ -1868,7 +1866,7 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 		left += count(res.Pair, res.PairRemaining, res.Pair != "" && res.Left == res.Pair, res.pairLegacy)
 		recordLegacy := false
 		if res.RecordRemaining > 0 {
-			_, recordLegacy = s.v1Record(ctx, t.run)
+			recordLegacy, _ = s.v1Record(ctx, t.run)
 		}
 		left += count("record of "+t.run, res.RecordRemaining, false, recordLegacy)
 		if left > 0 {

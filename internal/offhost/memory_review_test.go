@@ -127,12 +127,13 @@ func TestRekeyingAStopMovesItsMemoryImageWithIt(t *testing.T) {
 	}
 }
 
-// A stop's disk snapshot under the new key with its memory image still
-// under the old one leaves the record under the old key too: the image's
-// pass answered "pending" (a collection was mid-decision on it). The
-// record never names under the new key an image left under the old one.
-// Once the image can move, a retried re-key of the stop finishes the
-// three.
+// A stop's memory image whose pass answers "pending" (a collection is
+// mid-decision on it) holds the whole stop: the disk snapshot asked for
+// stays under the old key with it, and the record with both. Moved alone,
+// the disk snapshot would leave the record under the old key naming, under
+// the new one, one object of the stop, which no resume led by the record
+// could open. Once the image can move, a retried re-key of the stop moves
+// the three.
 func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 	ctx := context.Background()
 	objs := offhosttest.NewMemory()
@@ -169,43 +170,36 @@ func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 		}
 		return manifest.KID
 	}
+	for _, try := range []string{"with a decision pending on the image", "retried with the decision still pending"} {
+		res, err := store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
+		if err != nil || res.Status != RekeyPending || res.OldKeysRemaining == 0 {
+			t.Fatalf("%s: %+v, %v", try, res, err)
+		}
+		record, _, err := store.Latest(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kid(diskID) != k1.KID || kid(memID) != k1.KID || record.KID != k1.KID {
+			t.Fatalf("%s: disk %s, memory %s, record %s; the three were to stay under the old key %s",
+				try, kid(diskID), kid(memID), record.KID, k1.KID)
+		}
+	}
+
+	// The decision over: the retried re-key moves the image, the disk
+	// snapshot, and the record with them.
+	if err := objs.Delete(ctx, store.condemnedKey(memID)); err != nil {
+		t.Fatal(err)
+	}
 	res, err := store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
-	if err != nil || res.Status != RekeyPending || res.OldKeysRemaining == 0 {
-		t.Fatalf("with a decision pending on the image: %+v, %v", res, err)
+	if err != nil || res.Status != RekeyDone || res.OldKeysRemaining != 0 {
+		t.Fatalf("the retried re-key: %+v, %v", res, err)
 	}
 	record, _, err := store.Latest(ctx, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kid(diskID) != k2.KID || kid(memID) != k1.KID || record.KID != k1.KID {
-		t.Fatalf("after the pending pass: disk %s, memory %s, record %s", kid(diskID), kid(memID), record.KID)
-	}
-
-	// Retried while the decision still stands: the stop is under the new
-	// key already, and the record stays under the old one.
-	res, err = store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
-	if err != nil || res.Status != RekeyPending || res.OldKeysRemaining == 0 {
-		t.Fatalf("retried with the decision still pending: %+v, %v", res, err)
-	}
-	if record, _, err = store.Latest(ctx, runID); err != nil || record.KID != k1.KID {
-		t.Fatalf("the record moved to %s while its image is still under the old key (%v)", record.KID, err)
-	}
-
-	// The decision over: the retried re-key finds the stop moved, moves
-	// the image, and the record with it.
-	if err := objs.Delete(ctx, store.condemnedKey(memID)); err != nil {
-		t.Fatal(err)
-	}
-	res, err = store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
-	if err != nil || res.Status != RekeyAlready || res.OldKeysRemaining != 0 {
-		t.Fatalf("the retried re-key: %+v, %v", res, err)
-	}
-	record, _, err = store.Latest(ctx, runID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if image := kid(memID); image != k2.KID || record.KID != k2.KID || record.MemorySnapshot != memID {
-		t.Fatalf("after the retry: memory %s, record %s naming memory %q", image, record.KID, record.MemorySnapshot)
+	if disk, image := kid(diskID), kid(memID); disk != k2.KID || image != k2.KID || record.KID != k2.KID || record.MemorySnapshot != memID {
+		t.Fatalf("after the retry: disk %s, memory %s, record %s naming memory %q", disk, image, record.KID, record.MemorySnapshot)
 	}
 }
 
@@ -1044,7 +1038,9 @@ func TestAnUploadDoesNotTakeAnotherStopsImageStandingUnderItsID(t *testing.T) {
 
 // Collection keeps a memory image while the run's newest record names it
 // beside the disk snapshot the image pairs with, and no longer: named
-// beside another disk snapshot, it is kept by nothing.
+// beside another disk snapshot, it is kept by nothing, and it keeps
+// nothing: not the disk snapshot it pairs with, which the record does not
+// name.
 func TestCollectionKeepsAMemoryImageOnlyBesideTheDiskItPairsWith(t *testing.T) {
 	r := newKeyRig(t)
 	clock := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
@@ -1079,6 +1075,9 @@ func TestCollectionKeepsAMemoryImageOnlyBesideTheDiskItPairsWith(t *testing.T) {
 	}
 	if there, _ := r.store.HasSnapshot(r.ctx, otherDisk); !there {
 		t.Fatal("the disk snapshot the record names was collected")
+	}
+	if there, _ := r.store.HasSnapshot(r.ctx, revDisk); there {
+		t.Fatal("the disk snapshot the image pairs with, which the record does not name, was kept")
 	}
 }
 
@@ -1329,7 +1328,7 @@ func TestABulkPassCountsAnUnusableImageOnce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res.Status != RekeyPending || res.OldKeysRemaining != 1 || !res.Unusable || res.Pair != revMem || res.RecordRemaining != 0 {
+			if res.Status != RekeyPending || res.OldKeysRemaining != 1 || res.Left != revMem || res.LeftRemaining != 1 || res.Pair != revMem || res.RecordRemaining != 0 {
 				t.Fatalf("the %d. ask: %+v", pass, res)
 			}
 			if r.kid(t, revDisk) != k2.KID || r.kid(t, revMem) != k1.KID || r.record(t, revRun).KID != k2.KID {
@@ -1921,42 +1920,71 @@ func TestABulkPassOnAHostHoldingNoKeyOfAStopCountsItsThreeObjects(t *testing.T) 
 
 // A chunk missing, and the manifest gone by the time it is looked at: the
 // snapshot is reported gone, as one whose manifest was never there, and
-// not as one that cannot be used.
+// not as one that cannot be used. A memory image so gone, asked for by
+// itself, is one its pass leaves (nothing under the old key names it), and
+// the record still moves to the disk snapshot's key.
 func TestASnapshotWhoseManifestIsGoneByTheTimeItsMissingChunkIsLookedAtIsGone(t *testing.T) {
-	ctx := context.Background()
-	objs := offhosttest.NewMemory()
-	local, fmk, src := newCustodyMemoryStore(t, objs)
-	k1, err := src.Mint("acme", revRun)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(k1.Zero)
-	k2, err := src.Mint("acme", revRun)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(k2.Zero)
-	uploaded := memoryStop(t, local, &k1, revRun, revDisk, revMem, "memory")
-	faulty := offhosttest.NewFaulty(objs)
-	host := NewStore(faulty, "fleet", fmk, quiet())
-	host.ChunkBytes, host.Parallel = 4096, 2
-	host.conditional, host.conditionalPutMatch, host.conditionalDeleteMatch = true, true, true
-	host.SetKeySource(src)
-	var gone atomic.Bool
-	faulty.Set(func(f *offhosttest.Faulty) {
-		f.GetErr = func(key string) error {
-			switch {
-			case key == host.chunkKey(revMem, uploaded.Attempt, 0):
-				gone.Store(true)
-				return s3.ErrNotFound
-			case gone.Load() && key == host.manifestKey(revMem):
-				return s3.ErrNotFound
+	const otherDisk = "01jrevrdsk0000000000000002"
+	for _, c := range []struct {
+		name   string
+		id     string
+		paired bool
+	}{{"a disk snapshot", otherDisk, false}, {"a memory image", revMem, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			objs := offhosttest.NewMemory()
+			local, fmk, src := newCustodyMemoryStore(t, objs)
+			k1, err := src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
-		}
-	})
-	_, err = host.RekeySnapshot(ctx, RekeySnapshotRequest{ID: revMem, NewHold: &k2, Grace: time.Hour})
-	if !errors.Is(err, ErrNoSnapshot) {
-		t.Fatalf("a snapshot whose chunk is missing and whose manifest is gone by then: %v", err)
+			t.Cleanup(k1.Zero)
+			k2, err := src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(k2.Zero)
+			memoryStop(t, local, &k1, revRun, revDisk, revMem, "memory")
+			if _, err := local.UploadV2(ctx, Manifest{ID: otherDisk, Purpose: PurposeStop, Run: revRun, Tenant: "acme", GUID: "43"}, &k1, strings.NewReader("another disk")); err != nil {
+				t.Fatal(err)
+			}
+			uploaded, _, err := local.Manifest(ctx, c.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			faulty := offhosttest.NewFaulty(objs)
+			host := NewStore(faulty, "fleet", fmk, quiet())
+			host.ChunkBytes, host.Parallel = 4096, 2
+			host.conditional, host.conditionalPutMatch, host.conditionalDeleteMatch = true, true, true
+			host.SetKeySource(src)
+			var gone atomic.Bool
+			faulty.Set(func(f *offhosttest.Faulty) {
+				f.GetErr = func(key string) error {
+					switch {
+					case key == host.chunkKey(c.id, uploaded.Attempt, 0):
+						gone.Store(true)
+						return s3.ErrNotFound
+					case gone.Load() && key == host.manifestKey(c.id):
+						return s3.ErrNotFound
+					}
+					return nil
+				}
+			})
+			res, err := host.RekeySnapshot(ctx, RekeySnapshotRequest{ID: c.id, NewHold: &k2, Grace: time.Hour})
+			if !c.paired {
+				// No half of a stop that has a memory image: the pass is
+				// over, and the snapshot is gone.
+				if !errors.Is(err, ErrNoSnapshot) {
+					t.Fatalf("a snapshot whose chunk is missing and whose manifest is gone by then: %v, %+v", err, res)
+				}
+				return
+			}
+			if err != nil || res.Status != RekeyPending || res.Left != c.id || res.OldKeysRemaining != 0 || res.RecordGeneration == 0 {
+				t.Fatalf("a memory image gone, asked for by itself: %+v, %v", res, err)
+			}
+			if record, _, err := local.LatestPublic(ctx, revRun); err != nil || record.KID != k2.KID {
+				t.Fatalf("the record after the pass: %v, %s, want the disk snapshot's key %s", err, record.KID, k2.KID)
+			}
+		})
 	}
 }

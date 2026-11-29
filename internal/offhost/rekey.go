@@ -80,10 +80,13 @@ type RekeySnapshotResult struct {
 	Reason           string `json:"reason,omitempty"`
 	// Pair is the other object of the stop this snapshot is half of, when
 	// the pass had to do with it; PairRemaining is what it left under the
-	// old key, and Unusable says that is because it cannot be used.
+	// old key, for whatever reason. Left is an object of the stop the pass
+	// left because it cannot be used, the pair or the snapshot itself,
+	// and LeftRemaining what it leaves under the old key.
 	Pair          string `json:"pair,omitempty"`
 	PairRemaining int    `json:"pairRemaining,omitempty"`
-	Unusable      bool   `json:"unusable,omitempty"`
+	Left          string `json:"left,omitempty"`
+	LeftRemaining int    `json:"leftRemaining,omitempty"`
 	// RecordRemaining is what the stop's record left under the old key.
 	RecordRemaining int `json:"recordRemaining,omitempty"`
 }
@@ -203,7 +206,18 @@ func (s *Store) lockRekey(id string) func() {
 // together, whichever of the two is asked for (movePair), and the stop's
 // record last, once both are under the new key.
 func (s *Store) RekeySnapshot(ctx context.Context, req RekeySnapshotRequest) (RekeySnapshotResult, error) {
-	return s.rekeySnapshot(ctx, req, false)
+	res, err := s.rekeySnapshot(ctx, req, false)
+	if err == nil && res.Status == RekeyConflicted {
+		// Another pass changed the asked-for snapshot as this one read it,
+		// by then possibly after its pair moved under this key: one more
+		// whole pass, from where everything stands now, or the stop would
+		// rest with its two objects under two keys. When that one fails,
+		// the conflict stands as the answer, as for any conflict.
+		if again, againErr := s.rekeySnapshot(ctx, req, false); againErr == nil {
+			res = again
+		}
+	}
+	return res, err
 }
 
 // rekeySnapshot is RekeySnapshot; ofPair says this pass is the other
@@ -364,7 +378,10 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 				if pErr != nil {
 					return RekeySnapshotResult{}, pErr
 				}
-				res.Pair, res.PairRemaining, res.Unusable = other, rem, pair == pairUnusable
+				res.Pair, res.PairRemaining = other, rem
+				if pair == pairUnusable {
+					res.Left, res.LeftRemaining = other, rem
+				}
 				res.OldKeysRemaining += rem
 				if res.Reason == "" {
 					res.Reason = reason
@@ -473,6 +490,26 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 	if pErr != nil {
 		return RekeySnapshotResult{}, pErr
 	}
+	if pair == pairPending {
+		// The other half did not move, for a reason a retry clears. The
+		// asked-for snapshot stays with it: moved alone, it would leave the
+		// record under the old key naming, under the new one, one object of
+		// the stop.
+		return RekeySnapshotResult{
+			Snapshot:         id,
+			Run:              manifest.Run,
+			Tenant:           tenant,
+			Status:           RekeyPending,
+			OldKID:           oldKID,
+			NewKID:           newHold.KID,
+			NewWrapped:       newHold.Wrapped,
+			OldAttempt:       manifest.Attempt,
+			OldKeysRemaining: 1 + pairRemaining,
+			Pair:             pairID,
+			PairRemaining:    pairRemaining,
+			Reason:           pairReason,
+		}, nil
+	}
 
 	// Step 2: transcode each chunk from old attempt to new attempt, checking
 	// ciphertext size and SHA-256 and hashing plaintext as it streams through.
@@ -499,6 +536,24 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 		defer cancel()
 		_, _, _, _ = s.deleteUnnamedAttempt(cleanCtx, id, newAttempt)
 	}
+	// failed ends a pass whose asked-for snapshot could not be read as it
+	// stands (steps 2 and 3). A memory image asked for by itself, whose
+	// disk snapshot moved first, is then left where it is and counted, and
+	// its run's record moves to the disk snapshot's key: the end the same
+	// pass reaches when the disk snapshot is what was asked for
+	// (movePair's pair that cannot be used). Any other failure stops the
+	// whole re-key.
+	var oldHoldPtr *HoldKey
+	if hasOldHold {
+		oldHoldPtr = &oldHold
+	}
+	failed := func(cause error) (RekeySnapshotResult, error) {
+		dropNewAttempt()
+		if !ofPair && manifest.Purpose == PurposeMemory && pair == pairWhole && cantUse(cause) {
+			return s.imageLeftUnusable(ctx, req, manifest, id, tenant, oldKID, oldHoldPtr, newHold, hook, pairID, cause)
+		}
+		return RekeySnapshotResult{}, cause
+	}
 
 	streamHash := sha256.New()
 	var streamBytes int64
@@ -507,16 +562,14 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 	for i, want := range manifest.Chunks {
 		if !s.now().Before(lastPin.Add(pinEvery)) {
 			if err := s.Pin(ctx, id); err != nil {
-				dropNewAttempt()
-				return RekeySnapshotResult{}, fmt.Errorf("rekey %s: refresh pin: %w", id, err)
+				return failed(fmt.Errorf("rekey %s: refresh pin: %w", id, err))
 			}
 			lastPin = s.now()
 		}
 		ct, err := s.objects.Get(ctx, s.chunkKey(id, manifest.Attempt, i), want.Size+1)
 		if err != nil {
-			dropNewAttempt()
 			if !errors.Is(err, s3.ErrNotFound) {
-				return RekeySnapshotResult{}, fmt.Errorf("rekey %s: read chunk %d: %w", id, i, err)
+				return failed(fmt.Errorf("rekey %s: read chunk %d: %w", id, i, err))
 			}
 			// A chunk the manifest names is gone. Either the snapshot is not
 			// whole, or another pass changed it after this one read its
@@ -526,10 +579,11 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 			now, lookErr := s.objects.Get(ctx, s.manifestKey(id), maxSmallObject)
 			switch {
 			case errors.Is(lookErr, s3.ErrNotFound):
-				return RekeySnapshotResult{}, fmt.Errorf("%w: %s", ErrNoSnapshot, id)
+				return failed(fmt.Errorf("%w: %s", ErrNoSnapshot, id))
 			case lookErr != nil:
-				return RekeySnapshotResult{}, fmt.Errorf("rekey %s: read chunk %d: %w", id, i, err)
+				return failed(fmt.Errorf("rekey %s: read chunk %d: %w", id, i, err))
 			case !bytes.Equal(now, raw):
+				dropNewAttempt()
 				return RekeySnapshotResult{
 					Snapshot:         id,
 					Run:              manifest.Run,
@@ -544,51 +598,43 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 					Reason:           "snapshot changed under the re-key (another pass moved or re-wrapped it); nothing was written",
 				}, nil
 			}
-			return RekeySnapshotResult{}, fmt.Errorf("%w: rekey %s: read chunk %d: %w", ErrIncomplete, id, i, err)
+			return failed(fmt.Errorf("%w: rekey %s: read chunk %d: %w", ErrIncomplete, id, i, err))
 		}
 		if int64(len(ct)) != want.Size {
-			dropNewAttempt()
-			return RekeySnapshotResult{}, fmt.Errorf("%w: rekey %s: chunk %d size %d != %d", ErrCorrupt, id, i, len(ct), want.Size)
+			return failed(fmt.Errorf("%w: rekey %s: chunk %d size %d != %d", ErrCorrupt, id, i, len(ct), want.Size))
 		}
 		gotSum := sha256.Sum256(ct)
 		if hex.EncodeToString(gotSum[:]) != want.SHA256 {
-			dropNewAttempt()
-			return RekeySnapshotResult{}, fmt.Errorf("%w: rekey %s: chunk %d sha256 mismatch", ErrCorrupt, id, i)
+			return failed(fmt.Errorf("%w: rekey %s: chunk %d sha256 mismatch", ErrCorrupt, id, i))
 		}
 		if len(ct) < nonceSize+tagSize {
-			dropNewAttempt()
-			return RekeySnapshotResult{}, fmt.Errorf("%w: rekey %s: chunk %d truncated", ErrCorrupt, id, i)
+			return failed(fmt.Errorf("%w: rekey %s: chunk %d truncated", ErrCorrupt, id, i))
 		}
 		oldAAD, err := oldKeys.aad(id, manifest.Attempt, i)
 		if err != nil {
-			dropNewAttempt()
-			return RekeySnapshotResult{}, err
+			return failed(err)
 		}
 		plain, err := oldAEAD.Open(nil, ct[:nonceSize], ct[nonceSize:], oldAAD)
 		if err != nil {
-			dropNewAttempt()
-			return RekeySnapshotResult{}, fmt.Errorf("%w: rekey %s: open chunk %d: %v", ErrCorrupt, id, i, err)
+			return failed(fmt.Errorf("%w: rekey %s: open chunk %d: %v", ErrCorrupt, id, i, err))
 		}
 		streamHash.Write(plain)
 		streamBytes += int64(len(plain))
 		newAAD, err := newHold.ChunkAAD(id, newAttempt, i)
 		if err != nil {
 			clear(plain)
-			dropNewAttempt()
-			return RekeySnapshotResult{}, err
+			return failed(err)
 		}
 		out := make([]byte, nonceSize, nonceSize+len(plain)+tagSize)
 		if _, err := rand.Read(out[:nonceSize]); err != nil {
 			clear(plain)
-			dropNewAttempt()
-			return RekeySnapshotResult{}, err
+			return failed(err)
 		}
 		out = newAEAD.Seal(out, out[:nonceSize], plain, newAAD)
 		clear(plain)
 		newDigest := sha256.Sum256(out)
 		if err := s.objects.Put(ctx, s.chunkKey(id, newAttempt, i), out, s3.PutOptions{IfAbsent: true, ContentType: "application/octet-stream"}); err != nil {
-			dropNewAttempt()
-			return RekeySnapshotResult{}, fmt.Errorf("rekey %s: write chunk %d: %w", id, i, err)
+			return failed(fmt.Errorf("rekey %s: write chunk %d: %w", id, i, err))
 		}
 		newChunks[i] = Chunk{Size: int64(len(out)), SHA256: hex.EncodeToString(newDigest[:])}
 		newStored += int64(len(out))
@@ -597,12 +643,10 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 	// Step 3: verify plaintext stream hash equals old sealed streamSha256,
 	// verify new attempt is whole, and re-pin immediately before the swap.
 	if err := hook(3); err != nil {
-		dropNewAttempt()
-		return RekeySnapshotResult{}, err
+		return failed(err)
 	}
 	if hex.EncodeToString(streamHash.Sum(nil)) != manifest.StreamSHA256 || streamBytes != manifest.StreamBytes {
-		dropNewAttempt()
-		return RekeySnapshotResult{}, fmt.Errorf("%w: rekey %s: transcoded stream hash/size does not match old manifest", ErrCorrupt, id)
+		return failed(fmt.Errorf("%w: rekey %s: transcoded stream hash/size does not match old manifest", ErrCorrupt, id))
 	}
 	newManifest := Manifest{
 		Version:            manifestVersion,
@@ -628,12 +672,10 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 		v2:                 true,
 	}
 	if err := s.checkChunks(ctx, &newManifest); err != nil {
-		dropNewAttempt()
-		return RekeySnapshotResult{}, fmt.Errorf("rekey %s: verify new attempt: %w", id, err)
+		return failed(fmt.Errorf("rekey %s: verify new attempt: %w", id, err))
 	}
 	if err := s.Pin(ctx, id); err != nil {
-		dropNewAttempt()
-		return RekeySnapshotResult{}, fmt.Errorf("rekey %s: pre-swap pin: %w", id, err)
+		return failed(fmt.Errorf("rekey %s: pre-swap pin: %w", id, err))
 	}
 
 	// Step 4: conditional manifest swap with If-Match.
@@ -781,7 +823,7 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 	if pending {
 		status = RekeyPending
 	}
-	return RekeySnapshotResult{
+	res := RekeySnapshotResult{
 		Snapshot:         id,
 		Run:              manifest.Run,
 		Tenant:           tenant,
@@ -796,9 +838,56 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 		Reason:           reason,
 		Pair:             pairID,
 		PairRemaining:    pairRemaining,
-		Unusable:         pair == pairUnusable,
 		RecordRemaining:  recordRemaining,
-	}, nil
+	}
+	if pair == pairUnusable {
+		res.Left, res.LeftRemaining = pairID, pairRemaining
+	}
+	return res, nil
+}
+
+// imageLeftUnusable ends a pass that was asked for a memory image which
+// cannot be read as it stands, after its disk snapshot moved under the new
+// key: the image is left where it is and counted while its manifest
+// stands, and the run's record moves to the disk snapshot's key. It is the
+// end the same pass reaches when the disk snapshot is what was asked for
+// with an image that cannot be used (movePair).
+func (s *Store) imageLeftUnusable(ctx context.Context, req RekeySnapshotRequest, manifest *Manifest, id, tenant, oldKID string, oldHold, newHold *HoldKey, hook func(int) error, pairID string, cause error) (RekeySnapshotResult, error) {
+	if err := hook(7); err != nil {
+		return RekeySnapshotResult{}, err
+	}
+	left := 1
+	if _, mErr := s.manifestForRekey(ctx, id, req.Legacy); errors.Is(mErr, ErrNoSnapshot) {
+		left = 0
+	}
+	res := RekeySnapshotResult{
+		Snapshot:         id,
+		Run:              manifest.Run,
+		Tenant:           tenant,
+		Status:           RekeyPending,
+		OldKID:           oldKID,
+		NewKID:           newHold.KID,
+		NewWrapped:       newHold.Wrapped,
+		OldAttempt:       manifest.Attempt,
+		OldKeysRemaining: left,
+		Reason:           fmt.Sprintf("the memory image could not be re-keyed and is left as it is: %v", cause),
+		Pair:             pairID,
+		Left:             id,
+		LeftRemaining:    left,
+	}
+	gen, remaining, recordReason, rewrote, err := s.rekeyRunStoppedRecord(ctx, manifest.Run, id, tenant, oldHold, newHold, req.Legacy)
+	if err != nil {
+		return RekeySnapshotResult{}, err
+	}
+	if rewrote {
+		res.RecordGeneration = gen
+	}
+	res.RecordRemaining = remaining
+	res.OldKeysRemaining += remaining
+	if remaining > 0 {
+		res.Reason += "; " + recordReason
+	}
+	return res, nil
 }
 
 func (s *Store) legacyReadPolicy() bool {
@@ -1153,8 +1242,11 @@ func (s *Store) movePair(ctx context.Context, req RekeySnapshotRequest, manifest
 		res, err = s.rekeySnapshot(ctx, pairReq, true)
 	}
 	switch {
-	case err == nil && res.OldKeysRemaining == 0 && (res.Status == RekeyDone || res.Status == RekeyAlready):
-		return pairWhole, other, 0, "", nil
+	case err == nil && (res.Status == RekeyDone || res.Status == RekeyAlready):
+		// Under the new key. What its pass leaves under the old key is an
+		// attempt no manifest names any more, awaiting collection: said
+		// (remaining), and no reason to hold the record back.
+		return pairWhole, other, res.OldKeysRemaining, res.Reason, nil
 	case err == nil:
 		return pairPending, other, max(res.OldKeysRemaining, 1), "the stop's " + kind + " " + other + " is still under the old key: " + res.Reason, nil
 	case cantUse(err):
@@ -1343,12 +1435,37 @@ func (s *Store) laggingRecords(ctx context.Context, kids map[string]bool) ([]Rec
 			continue
 		}
 		pub := opened.Record()
-		if pub.State == RecordDestroyed || !kids[pub.KID] || !validID(pub.Snapshot) || IsBaseID(pub.Snapshot) {
+		// A record that names no snapshot, or a base image, is one too: a run
+		// started and never stopped, written running under an old key.
+		if pub.State == RecordDestroyed || !kids[pub.KID] {
 			continue
 		}
 		lagging = append(lagging, *pub)
 	}
 	return lagging, nil
+}
+
+// pairKey is the key the other half of the stop id is half of stands
+// under, when that is a key a pass by kids is not moving off and this host
+// holds it: a pass cut short after that half moved left it there, and a
+// pass asked for id then moves under it, transcoding nothing that stands
+// under it already. No such key when id is of no such stop, when the
+// other half is under a key of kids (or is v1, or gone), or when this host
+// does not hold its key.
+func (s *Store) pairKey(ctx context.Context, id string, legacy bool, kids map[string]bool) (HoldKey, bool) {
+	other := s.pairOf(ctx, id, legacy)
+	if other == "" {
+		return HoldKey{}, false
+	}
+	manifest, err := s.manifestForRekey(ctx, other, false)
+	if err != nil || manifest.KID == "" || manifest.KID == LegacyKID || kids[manifest.KID] {
+		return HoldKey{}, false
+	}
+	hold, err := s.source().Unwrap(manifest.Tenant, manifest.Run, manifest.WrappedKey)
+	if err != nil {
+		return HoldKey{}, false
+	}
+	return hold, true
 }
 
 // laggingKey says under which key a lagging record's disk snapshot stands.
@@ -1538,15 +1655,28 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 			key.Zero()
 		}
 	}()
-	// What this bulk pass has counted already. A run's record left under an
-	// old key is one record: a pass of either of its stop's objects that
-	// answered for it (moved it, or counted it as remaining) takes the run's
-	// place in recordAnswered. An object that cannot be used is one object,
-	// whichever of the stop's halves says so (unusableCounted). passed is
+	// What this bulk pass has counted already. An object left under an old
+	// key is one object, whichever pass says so: a snapshot, counted under
+	// its ID, or a run's record, counted under its run. recordAnswered is
+	// a run whose record a pass answered for, moved or counted. passed is
 	// every object this bulk pass has passed over.
-	recordAnswered := map[string]bool{}
+	counted := map[string]bool{}
 	unusableCounted := map[string]bool{}
+	recordAnswered := map[string]bool{}
 	passed := map[string]bool{}
+	// count notes n more objects under an old key, as key, once in this
+	// bulk pass; unusable says they are an object that cannot be used.
+	count := func(key string, n int, unusable bool) int {
+		if n <= 0 || counted[key] {
+			return 0
+		}
+		counted[key] = true
+		if unusable && !unusableCounted[key] {
+			unusableCounted[key] = true
+			stats.Unusable++
+		}
+		return n
+	}
 	// addNeed notes a hold key this host lacks, once.
 	addNeed := func(n KeyNeed) {
 		k := n.Tenant + "/" + n.Run + "/" + n.KID
@@ -1568,28 +1698,29 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 			Grace:   opts.Grace,
 		})
 		if err != nil {
-			// An object that cannot be used counts once: by its stop's other
-			// half, when that pass said so first.
-			if cantUse(err) && unusableCounted[t.id] {
-				return
-			}
-			if cantUse(err) {
-				stats.Unusable++
-				unusableCounted[t.id] = true
-			}
+			gone := errors.Is(err, ErrNoSnapshot)
 			var nk *NeedKeyError
-			if errors.As(err, &nk) {
+			switch {
+			case errors.As(err, &nk):
 				for _, n := range nk.Missing {
 					addNeed(n)
 				}
-			} else {
+			case !gone:
 				nonKeyFailures++
 			}
-			stats.OldKeysRemaining++
-			if t.v1 {
-				stats.LegacyRemaining++
+			// Gone is nothing under an old key: no manifest stands to name
+			// its chunks. Anything else that cannot be used is left where
+			// it is, and counts.
+			if gone {
+				return
 			}
-			stats.Reasons = append(stats.Reasons, fmt.Sprintf("%s: %v", t.id, err))
+			if left := count(t.id, 1, cantUse(err)); left > 0 {
+				stats.OldKeysRemaining += left
+				if t.v1 {
+					stats.LegacyRemaining++
+				}
+				stats.Reasons = append(stats.Reasons, fmt.Sprintf("%s: %v", t.id, err))
+			}
 			return
 		}
 		stats.Results = append(stats.Results, res)
@@ -1605,25 +1736,16 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 		}
 		if res.RecordGeneration > 0 {
 			stats.RecordsRewritten++
+		}
+		if res.RecordGeneration > 0 || res.RecordRemaining > 0 {
 			recordAnswered[t.run] = true
 		}
-		// What this pass's answer leaves under an old key, less what an
-		// earlier pass of this bulk pass counted already.
-		left := res.OldKeysRemaining
-		if res.PairRemaining > 0 && res.Unusable {
-			if unusableCounted[res.Pair] {
-				left -= res.PairRemaining
-			} else {
-				stats.Unusable++
-			}
-			unusableCounted[res.Pair] = true
-		}
-		if res.RecordRemaining > 0 {
-			if recordAnswered[t.run] {
-				left -= res.RecordRemaining
-			}
-			recordAnswered[t.run] = true
-		}
+		// What this pass's answer leaves under an old key: the snapshot
+		// itself, the other half of its stop, and the run's record, each
+		// once in this bulk pass.
+		left := count(t.id, res.OldKeysRemaining-res.PairRemaining-res.RecordRemaining, res.Left == t.id)
+		left += count(res.Pair, res.PairRemaining, res.Pair != "" && res.Left == res.Pair)
+		left += count("record of "+t.run, res.RecordRemaining, false)
 		if left > 0 {
 			stats.OldKeysRemaining += left
 			if t.v1 {
@@ -1646,12 +1768,21 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 			newHoldPtr = &hk
 		} else if hk, ok := minted[t.run]; ok {
 			newHoldPtr = &hk
+		} else if hk, ok := s.pairKey(ctx, t.id, t.v1, kidSet); ok {
+			// The other half of the stop is under a newer key already (a
+			// pass cut short): that is the key to move under, and nothing
+			// that stands under it is transcoded again.
+			passWith(t, &hk)
+			hk.Zero()
+			return
 		} else if hk, err := s.source().Mint(t.tenant, t.run); err == nil {
 			minted[t.run] = hk
 			newHoldPtr = &hk
 		} else if !errors.Is(err, errNotMintedHere) {
 			nonKeyFailures++
-			stats.OldKeysRemaining++
+			if count(t.id, 1, false) > 0 {
+				stats.OldKeysRemaining++
+			}
 			stats.Reasons = append(stats.Reasons, fmt.Sprintf("%s: mint a hold key for run %s: %v", t.id, t.run, err))
 			return
 		}
@@ -1671,6 +1802,9 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 			return stats, err
 		}
 		countRecord := func(pub RecordPublicV2, why string) {
+			if count("record of "+pub.Run, 1, false) == 0 {
+				return
+			}
 			stats.OldKeysRemaining++
 			reason := fmt.Sprintf("record of %s: still under old key %s", pub.Run, pub.KID)
 			if why != "" {
@@ -1690,8 +1824,16 @@ func (s *Store) RekeyBulk(ctx context.Context, opts RekeyBulkOptions) (RekeyBulk
 				countRecord(pub, fmt.Sprintf("run %s is %s; push new key to holder", pub.Run, pub.State))
 				continue
 			}
+			if !validID(pub.Snapshot) || IsBaseID(pub.Snapshot) {
+				// Nothing of the run's is named that a pass could move its
+				// key by.
+				countRecord(pub, "it names no snapshot to move its key by")
+				continue
+			}
+			// Keys the pass was given: by the disk snapshot's ID, by the
+			// memory image's, or by the run.
 			var given []HoldKey
-			for _, key := range []HoldKey{opts.NewKeys[t.id], opts.NewKeys[t.run]} {
+			for _, key := range []HoldKey{opts.NewKeys[t.id], opts.NewKeys[pub.MemorySnapshot], opts.NewKeys[t.run]} {
 				if key.KID != "" {
 					given = append(given, key)
 				}

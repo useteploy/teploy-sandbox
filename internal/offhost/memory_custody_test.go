@@ -501,8 +501,10 @@ func TestMemoryCustodyAdversarial14_RekeyAndCollectLeavesNothingUnderOldKey(t *t
 	if err != nil {
 		t.Fatalf("RekeyBulk: %v", err)
 	}
-	if stats.Rekeyed != 2 || stats.OldKeysRemaining != 0 {
-		t.Fatalf("RekeyBulk stats = %+v, want Rekeyed=2 OldKeysRemaining=0", stats)
+	// The stop's own pass moves its memory image, so the image's turn in
+	// the bulk pass finds it done already.
+	if stats.Rekeyed != 1 || stats.Already != 1 || stats.OldKeysRemaining != 0 {
+		t.Fatalf("RekeyBulk stats = %+v, want Rekeyed=1 Already=1 OldKeysRemaining=0", stats)
 	}
 
 	// Run Collect after grace so any aged markers/old attempts are gone.

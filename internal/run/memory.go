@@ -108,9 +108,14 @@ func cloneRemoteMemoryMeta(m *RemoteMemoryMeta) *RemoteMemoryMeta {
 	return &cp
 }
 
+// validRemoteMemoryMeta is whether a sealed payload's remoteMemory can be
+// followed. The stream hash is required: it is the pin to the image's
+// sealed section, and without it a download would take any attempt
+// standing under the image's ID.
 func validRemoteMemoryMeta(m RemoteMemoryMeta) bool {
+	pinned := len(m.StreamSHA256) == 64 && strings.Trim(m.StreamSHA256, "0123456789abcdef") == ""
 	return memoryID(m.ID) && m.Class != "" && len(m.Class) <= 128 &&
-		m.Disk != "" && m.MemoryMB > 0 && m.CPUs > 0 && m.CPUs <= 4096
+		m.Disk != "" && m.MemoryMB > 0 && m.CPUs > 0 && m.CPUs <= 4096 && pinned
 }
 
 // What a stopped run says of its memory image (`memory.state` on the

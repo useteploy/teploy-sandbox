@@ -605,6 +605,9 @@ func TestR1ARecordIsBelievedAboutMemoryAsItsSealedPayloadAgrees(t *testing.T) {
 			// Another image's ID, of the shape a memory image's has.
 			sealed["remoteMemory"].(map[string]any)["id"] = "01j" + strings.Repeat("z", 21) + "01"
 		},
+		"the sealed payload pins no stream hash": func(sealed map[string]any) {
+			delete(sealed["remoteMemory"].(map[string]any), "streamSha256")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bucket := offhosttest.NewMemory()
@@ -666,4 +669,147 @@ func TestR1ARecordIsBelievedAboutMemoryAsItsSealedPayloadAgrees(t *testing.T) {
 			must(t, b.manager.Destroy(bg, created.ID))
 		})
 	}
+}
+
+// memorySpy is a daemon's off-host service with its memory half watched:
+// what it is asked to download, and what its uploads answered.
+type memorySpy struct {
+	*offhost.Service
+	asked    []run.DownloadMemoryRequest
+	uploaded []run.UploadMemoryResult
+}
+
+func (s *memorySpy) DownloadMemory(ctx context.Context, req run.DownloadMemoryRequest, dst io.Writer) error {
+	s.asked = append(s.asked, req)
+	return s.Service.DownloadMemory(ctx, req, dst)
+}
+
+func (s *memorySpy) UploadMemory(ctx context.Context, req run.UploadMemoryRequest, stream io.Reader) (run.UploadMemoryResult, error) {
+	res, err := s.Service.UploadMemory(ctx, req, stream)
+	if err == nil {
+		s.uploaded = append(s.uploaded, res)
+	}
+	return res, err
+}
+
+// A resume fetches a memory image as its record pins it: under the key
+// the record leads the resume to expect, and as the stream whose hash the
+// record's sealed payload carries. That hash is the one the upload
+// answered with, from the manifest's sealed section. (The adversarial
+// tests call the download directly; this is the path a resume takes.)
+func TestAResumeFetchesMemoryAsItsRecordPinsIt(t *testing.T) {
+	bucket := offhosttest.NewMemory()
+	kms := newTrackedCloudKMS()
+	a := newPushedHost(t, bucket, bucket, "host-a", nil, "")
+	b := newPushedHost(t, bucket, bucket, "host-b", nil, "")
+	keepMemory(t, a.remoteHost)
+	keepMemory(t, b.remoteHost)
+	allBases := mergeBlessed(a.blessed, b.blessed)
+	a.blessed, b.blessed = allBases, allBases
+
+	const tenant = "acme"
+	runID := run.NewULID(time.Now())
+	k1, _ := kms.mint(t, tenant, runID)
+	uploaded := &memorySpy{Service: a.service}
+	a.manager.OffHost = uploaded
+	created, err := a.manager.Create(bg, run.CreateRequest{
+		ID: runID, Image: GoldenImage, Tenant: tenant,
+		Keys: &run.KeyBundle{Hold: copyKey(k1)}, Bases: a.blessed,
+	})
+	must(t, err)
+	a.write(t, created.ID, []byte("pinned-fetch"))
+	a.stop(t, created.ID)
+	stopped := a.get(t, created.ID)
+	if stopped.Remote == nil || stopped.Remote.MemorySnapshot == "" || len(uploaded.uploaded) != 1 || uploaded.uploaded[0].StreamSHA256 == "" {
+		t.Fatalf("the stop: remote %+v, uploads %+v", stopped.Remote, uploaded.uploaded)
+	}
+	image, pin := stopped.Remote.MemorySnapshot, uploaded.uploaded[0].StreamSHA256
+
+	// The record's sealed payload carries that hash.
+	latest, err := a.service.Latest(bg, runID)
+	must(t, err)
+	var sealed struct {
+		RemoteMemory *run.RemoteMemoryMeta `json:"remoteMemory"`
+	}
+	must(t, json.Unmarshal(latest.Payload, &sealed))
+	if sealed.RemoteMemory == nil || sealed.RemoteMemory.ID != image || sealed.RemoteMemory.StreamSHA256 != pin {
+		t.Fatalf("the record's sealed payload names %+v, want the image %s with the pinned stream %s", sealed.RemoteMemory, image, pin)
+	}
+
+	fetched := &memorySpy{Service: b.service}
+	b.manager.OffHost = fetched
+	k2, _ := kms.mint(t, tenant, runID)
+	open1 := kms.byKID[k1.KID]
+	open1.Run = runID
+	resumed, err := b.manager.ResumeWith(bg, runID, run.ResumeRequest{
+		Keys:  &run.KeyBundle{Hold: copyKey(k2), Open: []run.PushedKey{open1}},
+		Bases: b.blessed,
+		Expect: &run.RemoteExpect{
+			Generation: stopped.Remote.Generation,
+			Snapshot:   stopped.Remote.Snapshot,
+			KID:        k1.KID,
+		},
+	})
+	must(t, err)
+	if resumed.ResumedFrom != run.ResumedFromMemory || len(fetched.asked) != 1 {
+		t.Fatalf("resumed from %q after %d downloads", resumed.ResumedFrom, len(fetched.asked))
+	}
+	if got := fetched.asked[0]; got.ID != image || got.Run != runID || got.ExpectKID != k1.KID || got.ExpectStreamSHA256 != pin {
+		t.Fatalf("the resume asked for the memory image as %+v, want the record's key %s and its pinned stream %s", got, k1.KID, pin)
+	}
+	must(t, b.manager.Destroy(bg, runID))
+}
+
+// A key pushed to a running run rewrites the running record. The memory
+// image the record names stays named: it was dropped there, so collection
+// took the checkpoint's image for unreferenced, and a takeover after that
+// came back from the disk.
+func TestAKeyPushToARunningRunKeepsItsMemoryCheckpoint(t *testing.T) {
+	bucket := offhosttest.NewMemory()
+	kms := newTrackedCloudKMS()
+	a := newPushedHost(t, bucket, bucket, "host-a", nil, "")
+	keepMemory(t, a.remoteHost)
+
+	const tenant = "acme"
+	runID := run.NewULID(time.Now())
+	k1, _ := kms.mint(t, tenant, runID)
+	created, err := a.manager.Create(bg, run.CreateRequest{
+		ID: runID, Image: GoldenImage, Tenant: tenant,
+		Keys: &run.KeyBundle{Hold: copyKey(k1)}, Bases: a.blessed,
+	})
+	must(t, err)
+	a.write(t, created.ID, []byte("state-at-the-memory-checkpoint"))
+	info, err := a.manager.CheckpointExplicit(bg, created.ID, run.CheckpointRequest{Memory: true})
+	if err != nil {
+		t.Fatalf("memory checkpoint: %v", err)
+	}
+	before, _, err := a.store.LatestPublic(bg, runID)
+	must(t, err)
+	if before.MemorySnapshot == "" || before.MemorySnapshot != info.MemoryImage {
+		t.Fatalf("the checkpoint's record names memory %q, the checkpoint %q", before.MemorySnapshot, info.MemoryImage)
+	}
+
+	k2, _ := kms.mint(t, tenant, runID)
+	if _, err := a.manager.PushRunKeys(bg, runID, run.PushKeysRequest{Mode: "rotate", Hold: copyKey(k2)}); err != nil {
+		t.Fatalf("key push to the running run: %v", err)
+	}
+	after, _, err := a.store.LatestPublic(bg, runID)
+	must(t, err)
+	if after.KID != k2.KID || after.Snapshot != before.Snapshot || after.MemorySnapshot != before.MemorySnapshot {
+		t.Fatalf("the record after the key push: %+v; before it: %+v", after, before)
+	}
+	// And collection leaves both of the checkpoint's snapshots.
+	for range 2 {
+		if _, err := a.store.Collect(bg, 0); err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+	}
+	for name, id := range map[string]string{"disk snapshot": before.Snapshot, "memory image": info.MemoryImage} {
+		there, err := a.store.HasSnapshot(bg, id)
+		must(t, err)
+		if !there {
+			t.Fatalf("after the key push and a collection the checkpoint's %s is gone from the bucket", name)
+		}
+	}
+	must(t, a.manager.Destroy(bg, runID))
 }

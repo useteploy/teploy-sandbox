@@ -453,9 +453,11 @@ func TestACheckpointsLocalImageGoesWhenItIsOfNoMoreUse(t *testing.T) {
 				t.Fatalf("the checkpoint keeps images %v, want its one", kept)
 			}
 			want := act(t, a, created.ID)
-			left := slices.DeleteFunc(slices.Clone(a.imageIDs()), func(id string) bool { return id == kept[0] })
-			if len(left) != want || (want == 0 && len(a.imageIDs()) != 0) {
-				t.Fatalf("images after: %v, want the checkpoint's %v gone and %d other", a.imageIDs(), kept, want)
+			// Counted whole: the checkpoint's image is gone from the host,
+			// and only what came after it is there.
+			after := a.imageIDs()
+			if len(after) != want || slices.Contains(after, kept[0]) {
+				t.Fatalf("images after: %v, want the checkpoint's %v gone and %d other", after, kept, want)
 			}
 		})
 	}

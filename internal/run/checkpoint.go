@@ -32,10 +32,12 @@ import (
 // takeover after host loss restores the newest durable checkpoint or stop.
 //
 // A checkpoint's record is written only for the VM the checkpoint was
-// taken of, still running: the run's name is not enough to tell that (a
+// taken of, still running. The run's name is not enough to tell that (a
 // VM driver may reuse it after a stop and a resume, and a record from
-// before the stop would then stand over the stop's own), so every such
-// guard also holds the run's container generation (usageGen).
+// before the stop would then stand over the stop's own), and neither is
+// the run's container generation alone (a Run built from a record, for a
+// run that left this host and came back, starts again at zero): every
+// such guard is sameVM, on the Run's instance and its generation.
 
 const (
 	// MinCheckpointSec is the shortest per-run checkpoint cadence allowed.
@@ -138,6 +140,17 @@ func (m *Manager) resolveCheckpointInterval(reqSec int, inherit time.Duration) (
 	return m.CheckpointInterval, nil
 }
 
+// sameVM says whether live is the VM current was a copy of, still: the same
+// Run (its instance), running, in the same container generation of it. Work
+// started for a VM and finished after a stop and a resume, or after the run
+// left this host and came back as another Run, is not to land on what runs
+// now: a record written then stands over the stop's own.
+func sameVM(live, current *Run) bool {
+	return live.instance == current.instance &&
+		live.usageGen == current.usageGen &&
+		live.State == StateRunning && live.ContainerID == current.ContainerID
+}
+
 // waitCapture waits for any in-flight short local checkpoint capture on id to
 // finish before Stop, Fork, caller Snapshot, or Destroy checks exclusivity.
 func (m *Manager) waitCapture(ctx context.Context, id string) error {
@@ -193,7 +206,7 @@ func (m *Manager) beginCheckpointCapture(id string) (snapshot *Run, endCapture f
 	current, exists := m.runs[id]
 	if !exists || current.State != StateRunning || current.ContainerID == "" ||
 		current.pendingCleanup || current.exclusive || current.removing ||
-		current.capturing || current.checkpointUploading || current.checkpointAdvancing {
+		current.capturing || m.uploadingLocked(id) || current.checkpointAdvancing {
 		return nil, nil, nil, false
 	}
 	if current.Remote != nil && current.Remote.State == RemoteSuperseded {
@@ -202,7 +215,7 @@ func (m *Manager) beginCheckpointCapture(id string) (snapshot *Run, endCapture f
 	done := make(chan struct{})
 	current.capturing = true
 	current.captureDone = done
-	current.checkpointUploading = true
+	m.beginUploadLocked(id)
 	copied := *current
 	copied.checkpoints = slices.Clone(current.checkpoints)
 
@@ -222,9 +235,7 @@ func (m *Manager) beginCheckpointCapture(id string) (snapshot *Run, endCapture f
 	endUpload = func() {
 		upOnce.Do(func() {
 			m.mu.Lock()
-			if live, exists := m.runs[id]; exists {
-				live.checkpointUploading = false
-			}
+			m.endUploadLocked(id)
 			m.mu.Unlock()
 		})
 	}
@@ -323,7 +334,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 
 	scheduleNext := func() {
 		m.mu.Lock()
-		if live, exists := m.runs[id]; exists && live.checkpointInterval > 0 {
+		if live, exists := m.runs[id]; exists && live.instance == current.instance && live.checkpointInterval > 0 {
 			live.nextCheckpointAt = m.now().Add(live.checkpointInterval)
 		}
 		m.mu.Unlock()
@@ -408,7 +419,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 	)
 	m.mu.Lock()
 	live, exists := m.runs[id]
-	if !exists || live.State != StateRunning || live.ContainerID != current.ContainerID {
+	if !exists || !sameVM(live, current) {
 		m.mu.Unlock()
 		endCapture()
 		if !reuseLocal {
@@ -454,7 +465,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 	if m.OffHost == nil {
 		info := &CheckpointInfo{At: capturedAt, Snapshot: localSnapshotID(ref), PauseMs: pauseMs}
 		m.mu.Lock()
-		if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID && live.usageGen == current.usageGen {
+		if live, exists := m.runs[id]; exists && sameVM(live, current) {
 			live.lastCheckpoint = info
 			if live.checkpointInterval > 0 {
 				live.nextCheckpointAt = m.now().Add(live.checkpointInterval)
@@ -503,7 +514,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 	// checkpointAdvancing (B2 + Should-fix 1).
 	m.mu.Lock()
 	live, exists = m.runs[id]
-	if !exists || live.State != StateRunning || live.ContainerID != current.ContainerID || live.usageGen != current.usageGen ||
+	if !exists || !sameVM(live, current) ||
 		live.removing || live.exclusive || (live.Remote != nil && live.Remote.State == RemoteSuperseded) {
 		m.mu.Unlock()
 		return nil, false, nil
@@ -560,7 +571,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 	landedGen, writtenKey, advErr := m.advanceCheckpointRecord(advCtx, id, generation, ref, "", payload, writeKey, writeTenant, origKID)
 	cancelAdv()
 	if advErr != nil {
-		m.restoreCheckpointPin(id, current.ContainerID, current.usageGen, setPinKID, setPinSHA, prevPinKID, prevPinSHA, prevRemoteMem)
+		m.restoreCheckpointPin(current, setPinKID, setPinSHA, prevPinKID, prevPinSHA, prevRemoteMem)
 		endAdvance()
 		scheduleNext()
 		if errors.Is(advErr, ErrRemoteConflict) {
@@ -577,7 +588,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 	// then release checkpointAdvancing immediately so Stop/Destroy/Fork do not
 	// wait on Verify!
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID && live.usageGen == current.usageGen {
+	if live, exists := m.runs[id]; exists && sameVM(live, current) {
 		if landedGen > live.remoteGen {
 			live.remoteGen = landedGen
 		}
@@ -614,7 +625,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 	}
 	var releaseOldBase []string
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID && live.usageGen == current.usageGen &&
+	if live, exists := m.runs[id]; exists && sameVM(live, current) &&
 		!live.removing && !live.exclusive {
 		if live.base != "" && live.base != ref && !slices.Contains(live.checkpoints, live.base) {
 			releaseOldBase = append(releaseOldBase, live.base)
@@ -688,10 +699,10 @@ func (m *Manager) advanceCheckpointRecord(ctx context.Context, id string, genera
 
 // restoreCheckpointPin restores prevPin only if the run is still the same
 // running instance and still carries the exact pin this attempt installed (S5).
-func (m *Manager) restoreCheckpointPin(id, containerID string, generation uint64, setKID, setSHA, prevKID, prevSHA string, prevRemoteMem *RemoteMemoryMeta) {
+func (m *Manager) restoreCheckpointPin(current *Run, setKID, setSHA, prevKID, prevSHA string, prevRemoteMem *RemoteMemoryMeta) {
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists &&
-		live.State == StateRunning && live.ContainerID == containerID && live.usageGen == generation &&
+	if live, exists := m.runs[current.ID]; exists &&
+		sameVM(live, current) &&
 		live.remotePinKID == setKID && live.remotePinSHA256 == setSHA {
 		live.remotePinKID, live.remotePinSHA256 = prevKID, prevSHA
 		live.remoteMemory = prevRemoteMem
@@ -718,9 +729,9 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	}
 	minInterval := m.memoryCheckpointMin()
 
-	// Atomically validate state, enforce rate limit, and reserve capturing +
-	// checkpointUploading under m.mu so concurrent memory checkpoints cannot
-	// bypass the per-run rate limit.
+	// Atomically validate state, enforce rate limit, and reserve the
+	// capture and the upload under m.mu so concurrent memory checkpoints
+	// cannot bypass the per-run rate limit.
 	m.mu.Lock()
 	live, ok := m.runs[id]
 	if !ok {
@@ -735,7 +746,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: run %s was taken over by another daemon", ErrRemoteConflict, id)
 	}
-	if live.pendingCleanup || live.exclusive || live.removing || live.capturing || live.checkpointUploading || live.checkpointAdvancing {
+	if live.pendingCleanup || live.exclusive || live.removing || live.capturing || m.uploadingLocked(id) || live.checkpointAdvancing {
 		m.mu.Unlock()
 		return nil, ErrBusy
 	}
@@ -756,7 +767,9 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	live.capturing = true
 	live.captureDone = done
 	uploading := m.OffHost != nil
-	live.checkpointUploading = uploading
+	if uploading {
+		m.beginUploadLocked(id)
+	}
 	current := *live
 	current.remoteBases = cloneBases(live.remoteBases)
 	m.mu.Unlock()
@@ -780,9 +793,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 		}
 		upOnce.Do(func() {
 			m.mu.Lock()
-			if live, exists := m.runs[id]; exists {
-				live.checkpointUploading = false
-			}
+			m.endUploadLocked(id)
 			m.mu.Unlock()
 		})
 	}
@@ -796,7 +807,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 			return
 		}
 		m.mu.Lock()
-		if live, exists := m.runs[id]; exists {
+		if live, exists := m.runs[id]; exists && live.instance == current.instance {
 			live.lastMemoryCheckpointFailed = !succeeded
 		}
 		m.mu.Unlock()
@@ -808,10 +819,23 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 
 	ref := m.newSnapshotRef()
 	memImg, pause, note, err := rmk.SaveMemoryCheckpoint(ctx, id, current.ContainerID, ref)
-	if err != nil {
-		return nil, err
-	}
-	if memImg == nil {
+	if err != nil || memImg == nil {
+		// A capture that fails once the guest is paused (the hypervisor's
+		// snapshot refused, a resume that did not answer) paused it for
+		// nothing. It is charged as an attempt that fails later is, so that
+		// a caller retrying in a loop does not pause the guest again and
+		// again.
+		if pause > 0 {
+			m.mu.Lock()
+			if live, exists := m.runs[id]; exists && live.instance == current.instance {
+				live.lastMemoryCheckpointAt = m.now()
+			}
+			m.mu.Unlock()
+			charged = true
+		}
+		if err != nil {
+			return nil, err
+		}
 		m.releaseImages([]string{ref})
 		if note == "" {
 			note = "memory image was not saved"
@@ -834,7 +858,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	)
 	m.mu.Lock()
 	live, exists := m.runs[id]
-	if !exists || live.State != StateRunning || live.ContainerID != current.ContainerID {
+	if !exists || !sameVM(live, &current) {
 		m.mu.Unlock()
 		m.releaseImages([]string{ref})
 		m.releaseMemory(memImg)
@@ -921,7 +945,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	// Phase 2b: serialize record advance behind checkpointAdvancing.
 	m.mu.Lock()
 	live, exists = m.runs[id]
-	if !exists || live.State != StateRunning || live.ContainerID != current.ContainerID || live.usageGen != current.usageGen ||
+	if !exists || !sameVM(live, &current) ||
 		live.removing || live.exclusive || (live.Remote != nil && live.Remote.State == RemoteSuperseded) {
 		m.mu.Unlock()
 		return nil, ErrBusy
@@ -971,7 +995,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	landedGen, writtenKey, advErr := m.advanceCheckpointRecord(advCtx, id, generation, ref, remoteMem.ID, payload, writeKey, writeTenant, origKID)
 	cancelAdv()
 	if advErr != nil {
-		m.restoreCheckpointPin(id, current.ContainerID, current.usageGen, setPinKID, setPinSHA, prevPinKID, prevPinSHA, prevRemoteMem)
+		m.restoreCheckpointPin(&current, setPinKID, setPinSHA, prevPinKID, prevPinSHA, prevRemoteMem)
 		endAdvance()
 		if errors.Is(advErr, ErrRemoteConflict) {
 			recCtx, cancelRec := context.WithTimeout(context.WithoutCancel(ctx), checkpointAdvanceTimeout)
@@ -982,7 +1006,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	}
 
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID && live.usageGen == current.usageGen {
+	if live, exists := m.runs[id]; exists && sameVM(live, &current) {
 		if landedGen > live.remoteGen {
 			live.remoteGen = landedGen
 		}
@@ -1021,7 +1045,7 @@ func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req Checkpo
 	}
 	var releaseOldBase []string
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID && live.usageGen == current.usageGen &&
+	if live, exists := m.runs[id]; exists && sameVM(live, &current) &&
 		!live.removing && !live.exclusive {
 		if live.base != "" && live.base != ref && !slices.Contains(live.checkpoints, live.base) {
 			releaseOldBase = append(releaseOldBase, live.base)
@@ -1050,7 +1074,7 @@ func (m *Manager) dueCheckpoints() []string {
 	var due []string
 	m.mu.Lock()
 	for id, current := range m.runs {
-		if current.State != StateRunning || current.checkpointInterval <= 0 || current.checkpointUploading || current.checkpointAdvancing {
+		if current.State != StateRunning || current.checkpointInterval <= 0 || m.uploadingLocked(id) || current.checkpointAdvancing {
 			continue
 		}
 		if current.nextCheckpointAt.IsZero() {

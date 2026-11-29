@@ -223,6 +223,12 @@ type Run struct {
 	// sample started under one is dropped if it lands under the next,
 	// which a VM's reused name would not tell apart.
 	usageGen uint64
+	// instance identifies this Run object among all the manager
+	// registered. Another built for the same run is another VM, whatever
+	// its container is named and whatever its generation: a Run built
+	// from a record starts again at generation zero. Set when the Run is
+	// registered (registerRunLocked), never after.
+	instance uint64
 	// The run's access state (access.go): its epoch, its ports (copy on
 	// write), whether it moved here from remote storage since it last
 	// ran (its next resume raises the epoch), whether its access streams
@@ -280,7 +286,6 @@ type Run struct {
 	lastCapturedPauseMs   int64
 	capturing             bool
 	captureDone           chan struct{}
-	checkpointUploading   bool
 	checkpointAdvancing   bool
 	checkpointAdvanceDone chan struct{}
 }
@@ -455,6 +460,14 @@ type Manager struct {
 
 	mu   sync.Mutex
 	runs map[string]*Run
+	// instances is how many Run objects were registered: each took the
+	// next number as its instance (Run.instance). checkpointUploads counts,
+	// by run,
+	// the checkpoint uploads in flight: here and not on the Run, since a
+	// Run built from a record while an older VM's upload still runs knows
+	// nothing of that upload. Guarded by mu.
+	instances         uint64
+	checkpointUploads map[string]int
 
 	// snapshotNotes are caller snapshots' standing with remote storage:
 	// an upload owed and being retried, in flight, or a delete owed
@@ -532,10 +545,11 @@ type Manager struct {
 
 func NewManager(runtime Runtime, log *slog.Logger) *Manager {
 	m := &Manager{
-		runtime: runtime,
-		log:     log,
-		now:     time.Now,
-		runs:    make(map[string]*Run),
+		runtime:           runtime,
+		log:               log,
+		now:               time.Now,
+		runs:              make(map[string]*Run),
+		checkpointUploads: make(map[string]int),
 
 		tombstones:       make(map[string]uint64),
 		tombstoneTenants: make(map[string]string),
@@ -556,6 +570,38 @@ func NewManager(runtime Runtime, log *slog.Logger) *Manager {
 	}
 	m.execLog = newExecRegistry(func() time.Time { return m.now() })
 	return m
+}
+
+// registerRunLocked puts run in the registry under its ID as the next
+// instance of its run. Every Run that enters the registry does so through
+// here, and nothing else sets instance. Caller holds mu.
+func (m *Manager) registerRunLocked(run *Run) {
+	m.instances++
+	run.instance = m.instances
+	m.runs[run.ID] = run
+}
+
+// beginUploadLocked, endUploadLocked and uploadingLocked keep, by run, how
+// many checkpoint uploads are in flight. A second checkpoint and a key
+// push wait on that, whichever Run of the run is current: an upload
+// begun for a VM that has since stopped is still writing. Caller holds mu.
+func (m *Manager) beginUploadLocked(id string) {
+	if m.checkpointUploads == nil {
+		m.checkpointUploads = make(map[string]int)
+	}
+	m.checkpointUploads[id]++
+}
+
+func (m *Manager) endUploadLocked(id string) {
+	if m.checkpointUploads[id] <= 1 {
+		delete(m.checkpointUploads, id)
+		return
+	}
+	m.checkpointUploads[id]--
+}
+
+func (m *Manager) uploadingLocked(id string) bool {
+	return m.checkpointUploads[id] > 0
 }
 
 // SetClock overrides time for tests.
@@ -1138,7 +1184,7 @@ func (m *Manager) launch(ctx context.Context, b bootRequest, run *Run) (*Run, er
 		run.accessEpoch = m.accessFloor()
 	}
 	run.runningSince = m.now()
-	m.runs[b.id] = run
+	m.registerRunLocked(run)
 	view := m.viewLocked(run)
 	m.mu.Unlock()
 	return view, nil
@@ -1977,5 +2023,5 @@ func validEnvName(name string) bool {
 func (m *Manager) trackRollback(b bootRequest, res bootResult, containerID string, images []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.runs[b.id] = &Run{ID: b.id, Image: b.image, Network: b.network, ContainerID: containerID, Warm: res.warm, CacheDir: res.cacheDir, CachePath: res.cachePath, ExpiresAt: m.now(), State: StateRunning, OnExpire: OnExpireDestroy, limits: b.limits, images: images, pendingCleanup: true}
+	m.registerRunLocked(&Run{ID: b.id, Image: b.image, Network: b.network, ContainerID: containerID, Warm: res.warm, CacheDir: res.cacheDir, CachePath: res.cachePath, ExpiresAt: m.now(), State: StateRunning, OnExpire: OnExpireDestroy, limits: b.limits, images: images, pendingCleanup: true})
 }

@@ -183,7 +183,7 @@ func (m *Manager) LoadState(ctx context.Context, dir string) (int, error) {
 			// Stopped before access was on: it starts now.
 			run.accessEpoch = m.accessFloor()
 		}
-		m.runs[run.ID] = run
+		m.registerRunLocked(run)
 	}
 	for id, generation := range tombstones {
 		m.tombstones[id] = generation

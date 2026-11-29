@@ -1440,7 +1440,7 @@ func (m *Manager) replaceHeld(id string, adopted *Run) (ahead bool) {
 		adopted.accessEpoch, adopted.accessPorts, adopted.accessDirty = old.accessEpoch, old.accessPorts, old.accessDirty
 	}
 	released, memory := []string{old.snapshot, old.base}, old.memory
-	m.runs[id] = adopted
+	m.registerRunLocked(adopted)
 	m.mu.Unlock()
 	m.releaseImages(released)
 	// The new view is of another stop: the old one's image is paired
@@ -1613,7 +1613,7 @@ func (m *Manager) adoptUnknown(ctx context.Context, latest RemoteRecord, takeove
 			// can be ahead of it.
 			floorAhead = m.reconcileAccessFromRecordLocked(adopted, recordAccess{Epoch: adopted.accessEpoch, Ports: adopted.accessPorts}, false)
 		}
-		m.runs[latest.Run] = adopted
+		m.registerRunLocked(adopted)
 	}
 	m.mu.Unlock()
 	m.persist()
@@ -1810,7 +1810,7 @@ func (m *Manager) unclaimHeld(ctx context.Context, id string) {
 	// "Durable" was true before the claim. The resume that just failed
 	// may have failed on exactly that no longer being so (a chunk gone):
 	// it is asked before it is said again.
-	state := RemoteState{State: RemoteDurable, Snapshot: name, Local: local}
+	state := RemoteState{State: RemoteDurable, Snapshot: name, Local: local, MemorySnapshot: memSnapID}
 	verifyErr := m.OffHost.Verify(attempt, snapshot)
 	switch {
 	case verifyErr != nil && !errors.Is(verifyErr, ErrRemoteIncomplete):

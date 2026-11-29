@@ -979,3 +979,207 @@ func TestRekeyingAnImageWhoseDiskSnapshotIsGone(t *testing.T) {
 		t.Fatalf("image %s, record %s, want %s", r.kid(t, revMem), record.KID, k2.KID)
 	}
 }
+
+// stopsPair holds what a record names as a stop's memory image to what
+// stands: a disk snapshot named as one is no image, whatever its ID.
+// (Two guards stand in front of this for a record a daemon could write;
+// this is the one that asks what the object is.)
+func TestStopsPairRefusesADiskSnapshotNamedAsAMemoryImage(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	const other = "01jrevrdsk0000000000000002"
+	for _, id := range []string{revDisk, other} {
+		if _, err := r.store.UploadV2(r.ctx, Manifest{ID: id, Purpose: PurposeStop, Run: revRun, Tenant: "acme", GUID: "42"}, &k1, strings.NewReader("disk")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.store.AdvanceV2(r.ctx, Record{
+		Run: revRun, Generation: 1, State: RecordStopped, Tenant: "acme",
+		Snapshot: revDisk, MemorySnapshot: other, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-a", false); err != nil {
+		t.Fatalf("the record writer: %v", err)
+	}
+	manifest, _, err := r.store.Manifest(r.ctx, revDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if followed, ok, err := r.store.stopsPair(r.ctx, manifest, revDisk, false); err != nil || ok || followed != "" {
+		t.Fatalf("a disk snapshot named as the memory image is followed as %q (%t, %v)", followed, ok, err)
+	}
+}
+
+// An upload that finds a manifest already standing under the image's ID,
+// and opening under a key this host holds, takes it as its own only when
+// it is a memory image paired with the disk snapshot asked for.
+func TestAnUploadDoesNotTakeAnotherStopsImageStandingUnderItsID(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	const otherDisk = "01jrevrdsk0000000000000002"
+	if _, err := r.store.UploadV2(r.ctx, Manifest{ID: revMem, Purpose: PurposeMemory, Run: revRun, Tenant: "acme", DiskSnapshot: otherDisk, GUID: "42"}, &k1, strings.NewReader("another stop's memory")); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(r.store, newPool(), Config{Daemon: "host-a"}, quiet())
+	if _, err := svc.UploadMemory(r.ctx, run.UploadMemoryRequest{ID: revMem, Run: revRun, DiskID: revDisk, DiskGUID: "42", Tenant: "acme", Key: k1.Wrapped}, strings.NewReader("the guest's memory")); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("an upload that found another stop's image under its ID: %v, want ErrCorrupt", err)
+	}
+}
+
+// Collection keeps a memory image while the run's newest record names it
+// beside the disk snapshot the image pairs with, and no longer: named
+// beside another disk snapshot, it is kept by nothing.
+func TestCollectionKeepsAMemoryImageOnlyBesideTheDiskItPairsWith(t *testing.T) {
+	r := newKeyRig(t)
+	clock := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	r.store.now = func() time.Time { return clock }
+	r.objs.Now = func() time.Time { return clock }
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	const otherDisk = "01jrevrdsk0000000000000002"
+	if _, err := r.store.UploadV2(r.ctx, Manifest{ID: revMem, Purpose: PurposeMemory, Run: revRun, Tenant: "acme", DiskSnapshot: revDisk, GUID: "42"}, &k1, strings.NewReader("memory")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store.UploadV2(r.ctx, Manifest{ID: otherDisk, Purpose: PurposeStop, Run: revRun, Tenant: "acme", GUID: "43"}, &k1, strings.NewReader("another disk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.AdvanceV2(r.ctx, Record{
+		Run: revRun, Generation: 1, State: RecordStopped, Tenant: "acme",
+		Snapshot: otherDisk, MemorySnapshot: revMem, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-a", false); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		clock = clock.Add(2 * time.Hour)
+		if _, err := r.store.Collect(r.ctx, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if there, _ := r.store.HasSnapshot(r.ctx, revMem); there {
+		t.Fatal("a memory image named beside a disk snapshot it does not pair with was kept")
+	}
+	if there, _ := r.store.HasSnapshot(r.ctx, otherDisk); !there {
+		t.Fatal("the disk snapshot the record names was collected")
+	}
+}
+
+// collectClock is a clock for a store and its bucket that, once, does
+// something just before a collection looks at what changed since it
+// read. A collection asks the store's clock twice: at its start, and at
+// that look.
+type collectClock struct {
+	now      time.Time
+	inject   func()
+	injected bool
+	looks    int
+}
+
+func (c *collectClock) store() time.Time {
+	c.looks++
+	if c.looks == 2 && c.inject != nil {
+		c.injected = true
+		c.inject()
+	}
+	return c.now
+}
+
+func (c *collectClock) bucket() time.Time { return c.now }
+
+// arm makes the next collection the one something happens in.
+func (c *collectClock) arm(inject func()) {
+	c.inject, c.injected, c.looks = inject, false, 0
+	c.now = c.now.Add(2 * time.Hour)
+}
+
+// A record written while a collection is reading names a memory image the
+// collection had found unreferenced: the image is kept for that record.
+func TestAMemoryImageNamedByARecordWrittenDuringACollectionIsSpared(t *testing.T) {
+	r := newKeyRig(t)
+	clock := &collectClock{now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	r.store.now = clock.store
+	r.objs.Now = clock.bucket
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	// A newer record drops the image: it is unreferenced.
+	if err := r.store.AdvanceV2(r.ctx, Record{
+		Run: revRun, Generation: 2, State: RecordStopped, Tenant: "acme",
+		Snapshot: revDisk, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-a", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store.Collect(r.ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	clock.arm(func() {
+		if err := r.store.AdvanceV2(r.ctx, Record{
+			Run: revRun, Generation: 3, State: RecordStopped, Tenant: "acme",
+			Snapshot: revDisk, MemorySnapshot: revMem, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+		}, &k1, "host-a", false); err != nil {
+			t.Errorf("the record written during the collection: %v", err)
+		}
+	})
+	stats, err := r.store.Collect(r.ctx, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clock.injected || stats.Spared == 0 {
+		t.Fatalf("the collection: spared %d, injected %t, looks %d (%+v)", stats.Spared, clock.injected, clock.looks, stats)
+	}
+	if there, _ := r.store.HasSnapshot(r.ctx, revMem); !there {
+		t.Fatal("the memory image a record written during the collection names was collected")
+	}
+}
+
+// A memory image uploaded while a collection is reading pairs with a disk
+// snapshot the collection had found unreferenced: the disk snapshot is
+// kept for that image.
+func TestADiskSnapshotANewMemoryImagePairsWithIsSpared(t *testing.T) {
+	r := newKeyRig(t)
+	clock := &collectClock{now: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	r.store.now = clock.store
+	r.objs.Now = clock.bucket
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	if err := r.store.AdvanceV2(r.ctx, Record{Run: revRun, Generation: 2, State: RecordDestroyed, Tenant: "acme"}, nil, "host-a", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store.Collect(r.ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	const freshImage = "01jrevrmem0000000000000002"
+	clock.arm(func() {
+		if _, err := r.store.UploadV2(r.ctx, Manifest{ID: freshImage, Purpose: PurposeMemory, Run: revRun, Tenant: "acme", DiskSnapshot: revDisk, GUID: "42"}, &k1, strings.NewReader("a new memory image")); err != nil {
+			t.Errorf("the image uploaded during the collection: %v", err)
+		}
+	})
+	stats, err := r.store.Collect(r.ctx, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clock.injected || stats.Spared == 0 {
+		t.Fatalf("the collection: spared %d, injected %t, looks %d (%+v)", stats.Spared, clock.injected, clock.looks, stats)
+	}
+	if there, _ := r.store.HasSnapshot(r.ctx, revDisk); !there {
+		t.Fatal("the disk snapshot a memory image uploaded during the collection pairs with was collected")
+	}
+	if there, _ := r.store.HasSnapshot(r.ctx, revMem); there {
+		t.Fatal("the destroyed run's own memory image was kept")
+	}
+}

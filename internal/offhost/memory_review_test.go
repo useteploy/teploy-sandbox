@@ -1183,3 +1183,42 @@ func TestADiskSnapshotANewMemoryImagePairsWithIsSpared(t *testing.T) {
 		t.Fatal("the destroyed run's own memory image was kept")
 	}
 }
+
+// Two re-keys asked for at once, one for each half of a stop, both end.
+// Each takes the locks of the pair, in one order whichever half it was
+// asked for; each holding one and wanting the other, they would wait for
+// each other for ever.
+func TestTwoRekeysOfOneStopsHalvesAskedForAtOnceBothEnd(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	for range 20 {
+		done := make(chan error, 2)
+		go func() {
+			_, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revDisk, Grace: time.Hour})
+			done <- err
+		}()
+		go func() {
+			_, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revMem, Grace: time.Hour})
+			done <- err
+		}()
+		for range 2 {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("one of the two re-keys: %v", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("two re-keys of one stop's halves, asked for at once, did not both return")
+			}
+		}
+	}
+	record := r.record(t, revRun)
+	if record.KID == k1.KID || record.KID != r.kid(t, revDisk) || record.KID != r.kid(t, revMem) {
+		t.Fatalf("after twenty rounds: record %s, disk %s, image %s (was %s)", record.KID, r.kid(t, revDisk), r.kid(t, revMem), k1.KID)
+	}
+}

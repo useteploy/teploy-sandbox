@@ -203,7 +203,16 @@ func (s *Store) rekeySnapshot(ctx context.Context, req RekeySnapshotRequest, ofP
 	if !validID(id) || IsBaseID(id) {
 		return RekeySnapshotResult{}, fmt.Errorf("%w: %q is not a re-keyable tenant snapshot ID", ErrCorrupt, id)
 	}
-	unlock := s.lockRekey(id)
+	// The asked-for object and the other half of its pair are locked
+	// together, in one order whichever is asked for: two passes each
+	// holding one of a pair and wanting the other would wait for each
+	// other for ever. A pass that is the other half holds both already.
+	var unlock func()
+	if ofPair {
+		unlock = func() {}
+	} else {
+		unlock = s.lockRekeyPair(id, s.pairOf(ctx, id, req.Legacy))
+	}
 	defer unlock()
 	grace := req.Grace
 	if grace <= 0 {
@@ -880,6 +889,67 @@ func (s *Store) stopsMemoryImage(ctx context.Context, runID, snapshotID string, 
 	default:
 		return "", fmt.Errorf("record %s has unsupported version %d", runID, version)
 	}
+}
+
+// lockRekeyPair locks a and b for a re-key, in one order whatever they are
+// given in, and returns what unlocks both.
+func (s *Store) lockRekeyPair(a, b string) func() {
+	if b == "" || b == a {
+		return s.lockRekey(a)
+	}
+	first, second := a, b
+	if second < first {
+		first, second = second, first
+	}
+	unlockFirst, unlockSecond := s.lockRekey(first), s.lockRekey(second)
+	return func() {
+		unlockSecond()
+		unlockFirst()
+	}
+}
+
+// pairOf is the other object of the stop id is half of, read without the
+// re-key locks, so that they can be taken for both: "" when there is
+// none, and when it cannot be told yet (the pass itself says why).
+func (s *Store) pairOf(ctx context.Context, id string, legacy bool) string {
+	raw, err := s.objects.Get(ctx, s.manifestKey(id), maxSmallObject)
+	if err != nil {
+		return ""
+	}
+	version, err := InspectEnvelopeVersion(raw)
+	if err != nil {
+		return ""
+	}
+	var manifest *Manifest
+	switch version {
+	case EnvelopeVersionV2:
+		opened, err := OpenPublicV2(s.keys, kindManifest, id, raw)
+		if err != nil {
+			return ""
+		}
+		manifest = manifestOfPublic(&opened)
+	case envelopeVersion:
+		if !legacy {
+			return ""
+		}
+		doc, key, err := OpenV1IfAllowed(s.keys, kindManifest, id, raw, V1ReadPolicy{AllowLegacyRead: true})
+		if err != nil {
+			return ""
+		}
+		clear(key.raw)
+		var migrated Manifest
+		if json.Unmarshal(doc, &migrated) != nil {
+			return ""
+		}
+		manifest = &migrated
+	default:
+		return ""
+	}
+	other, ok, _ := s.stopsPair(ctx, manifest, id, legacy)
+	if !ok {
+		return ""
+	}
+	return other
 }
 
 // pairState says where the other object of a stop's pair stands after

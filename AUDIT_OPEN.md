@@ -5546,7 +5546,13 @@ configuration into an image, and reads a sealed one as the daemon.
   the disk GUID, the class, the size and the CPUs; the sealed
   directory's mode; the saved-configuration rule; the format rules of a
   memory manifest and of a record naming one; the pins a resume passes
-  into its download; and, of the key operations below, each fix.
+  into its download; and, of the key operations below, each fix,
+  including, of the key-custody review's third pass: the read-back of a
+  missing chunk in each of its three answers, a pair's second pass, the
+  lock on a pair found late, the answer of a snapshot already moved, each
+  of a bulk pass's countings, a forged record told apart, a key given or
+  held, the tenant filter, and collection's keeping of an image while the
+  record names it beside its disk.
   Not isolated by any test, each a second line behind one that is
   tested: the fetch's fallback on a download error raised after a
   complete import (a corrupt image fails in the import first); the
@@ -5658,6 +5664,40 @@ stop's image is held to what stands: a memory image pairing with that
 disk snapshot, never the snapshot itself. A bulk pass by key ID also
 goes by records still under an old key, so a pass cut short between
 its objects' move and the record's is finished by the next one.
+
+A third pass found no blocker, and four defects in that rule, each
+reproduced:
+
+- **A sound image moved by another re-key as it was read was classed
+  unusable.** A chunk of the attempt this pass had read of answered 404,
+  because the other re-key had deleted it; the record then moved under
+  one key naming a whole image under another. A missing chunk is now
+  told apart where it is read: the manifest is read once more, and one
+  that changed answers conflicted, which the pair's pass follows once;
+  one that stands is an image that cannot be used.
+- **A run written without key custody, with an image, did not migrate
+  whole** on a daemon without legacy read: the image was read under the
+  store's own policy for v1, not under the request's. It is read as the
+  request allows.
+- **Asked for by the single route, an image of such a run answered
+  "rekeyed" while its record stayed v1.** The record's legacy branch
+  follows an image too.
+- **One record of a run running on another host was counted three times
+  in a bulk pass, and every later pass transcoded its stop's objects
+  again.** A bulk pass counts a record once, counts a running record and
+  leaves it to the holder, and moves a record left under an old key onto
+  the key its objects already share, without transcoding them.
+
+Of its nits: an image that cannot be used counts once, whichever of the
+stop's halves says so; the other half of a stop found after the locks
+were taken is locked, or left to the pass that holds it; a snapshot
+already under the key answers as one about to move while its unusable
+image stands; and a bulk pass for one tenant leaves another tenant's
+record alone, as it leaves its snapshots. Of three guards it found held
+by no test, two have one (the one order a pair is locked in, and
+collection's keeping of an image while the record names it beside its
+disk), and the third was a second line behind the check tested in front
+of it, and is removed.
 
 **Open, for the owner:** whether a memory image may be uploaded at all
 without key custody. There it is sealed under a data key the fleet key

@@ -570,13 +570,30 @@ condemned.
   locally-encrypted ZFS dataset and restores copy-on-write (`resumedFrom:
   "memory"`). On a different `hostClass`, no memory chunks are fetched and the
   run cold-boots from disk (`resumedFrom: "disk"`). Any fetch, integrity, or
-  restore error falls back cleanly to cold disk boot.
+  restore error falls back cleanly to cold disk boot. Before the pool is asked
+  for the dataset, the image is held to the run: its class, its size, and the
+  GUID of the disk snapshot the run is about to boot from. An image saved
+  under a runtime base directory other than this daemon's is refused too.
 - **Explicit memory checkpoints:** `POST /v1/runs/{id}/checkpoint` with
   `{"memory": true}` captures a paired disk+memory checkpoint of a running VM
   (never periodic), rate-limited per run by `--vm-memory-checkpoint-min`
   (`SBX_VM_MEMORY_CHECKPOINT_MIN`, default `10m`; excess calls answer 429).
   With `--vm-memory-snapshots` off or under the Docker driver, `{memory: true}`
-  answers 400.
+  answers 400. With `{}` or `{"memory": false}` it takes a disk-only checkpoint
+  at once. After a host is lost, `resume {takeover: true}` comes back from the
+  checkpoint, from memory where the class matches.
+
+Limits, each recorded in `AUDIT_OPEN.md` (2026-11-28, R1):
+
+- A memory upload that fails never fails the stop: the run is durable without
+  memory, and resumes from its disk.
+- Under pushed key custody, a resume that lacks the memory image's key boots
+  from the disk and logs why; it does not answer 428 for the memory alone.
+- A memory checkpoint pauses the guest for the whole memory write, and its
+  upload is whole, never incremental.
+- Without remote storage a memory checkpoint is kept on the host only, until
+  the run's next checkpoint, stop or destroy, and nothing resumes from it.
+- The checkpoint rate limit is kept in memory: a daemon restart forgets it.
 
 ### Host sizing
 

@@ -5431,18 +5431,190 @@ no condemned copy.
   (`TestCheckpoint*`) plus a `vmintegration` test
   (`vm_checkpoint_integration_test.go`); **not run live** on bare metal
   or real S3 yet.
-- **R1 off-host memory images & explicit memory checkpoints
-  (`--vm-memory-checkpoint-min`, `POST /v1/runs/{id}/checkpoint`, `hostClass`):**
-  sparse `SEEK_DATA`/`SEEK_HOLE` + zero-page-skipping extent-stream format,
-  `PurposeMemory` under v2 hold keys (never FMK / never `base-`), manifest
-  `diskSnapshot` + record `memorySnapshot` pairing, same-round GC condemnation
-  when a paired disk snapshot is condemned, `RekeyBulk`/`Rotate`/`Rewrap`
-  preservation, `hostClass` in `GET /v1/capacity` (omitted when
-  `--vm-memory-snapshots` is off), cross-host memory restore with zero-fetch
-  disk fallback on class mismatch and corrupt-image disk fallback, rate-limited
-  explicit memory checkpoints, and key custody adversarial tests 1, 2, 6, and 14
-  extended to `PurposeMemory`. Verified with `-race` unit/fake suites
-  (`TestMemoryStream*`, `TestMemorySnapshot*`, `TestMemoryCustodyAdversarial*`,
-  `TestR1*`, `TestServeMemoryCheckpointMinFlags`) plus a `vmintegration` test
-  scaffold (`vm_r1_memory_integration_test.go`); **not run live** on bare metal
-  or real S3 yet.
+
+## 2026-11-28 — R1: off-host memory images and explicit memory checkpoints
+
+Off by default. Nothing of it exists without `--vm-memory-snapshots`, and
+the upload, the cross-host restore and the off-host half of a memory
+checkpoint also need remote storage. With both off the daemon is
+`main`'s, except for one added route, `POST /v1/runs/{id}/checkpoint`, and
+one new answer, 429. Branch `feat/r1-offhost-memory`.
+
+The branch was taken over uncommitted and never built: its tests did not
+compile (fixture IDs that were not snapshot IDs, helpers that do not
+exist) and its live test was a scaffold that skipped itself. This entry
+is what was done to it, and what the first live run then found.
+
+### What is done
+
+- **The stream.** A sealed image leaves its host as `TPMEM01`: a JSON
+  header, `config.json`, `state.json`, the memory file's logical size,
+  then its data as extents (offset, length, bytes) and a zero sentinel.
+  `SEEK_DATA`/`SEEK_HOLE` skip the file's holes, and a 4 KiB scan the
+  zero pages inside what is allocated. On the way in the file is made
+  the logical size and only the extents are written. The decoder refuses
+  a bad magic, a version it does not know, a header over 64 KiB,
+  `config.json` or `state.json` over their limits, a memory size outside
+  the image's bounds, a zero-length, out-of-order or overlapping extent,
+  an extent past the logical size, and anything after the sentinel.
+- **The object.** A memory image is a snapshot of purpose `memory`. Its
+  public section names the disk snapshot it pairs with (`diskSnapshot`),
+  and a record's public section names the image its stop or checkpoint
+  uploaded (`memorySnapshot`), so collection sees the pairing without a
+  tenant's key. What a resuming host checks before it fetches a byte is
+  in the record's sealed payload: the image's host class, size and CPUs,
+  and the stream hash read from the manifest's sealed section. A record
+  whose public section and sealed payload disagree names no image.
+- **Keys.** Under key custody a `memory` object is sealed under the run's
+  hold key: never under the fleet key, never under a `base-` ID. A
+  download checks the run, the tenant, the paired disk snapshot, the
+  expected key ID and the pinned stream hash before the first chunk.
+  Re-keying, rotation and re-wrapping carry both fields through.
+  Adversarial tests 1, 2, 6 and 14 of the key custody design are extended
+  to `memory` objects.
+- **Collection.** A `memory` object is kept only while the run's newest
+  record names it and its disk snapshot is kept; it is broken when its
+  disk snapshot is, and condemned in the round that condemns it.
+- **The upload.** A stop uploads the memory image after its disk snapshot
+  and before the record. A memory upload that fails is logged and the
+  stop stands, without memory.
+- **The restore.** A resume on a host with no image of its own for the
+  run fetches the remote one only when this host's `hostClass` is the
+  image's; otherwise nothing is fetched and the run boots from its disk.
+  Any failure of the fetch, the import or the restore boots the disk.
+  Before the pool is asked for a dataset the stream's header is held to
+  the run: its class, its size, its CPUs, and the GUID of the disk
+  snapshot the run is about to boot from.
+- **`hostClass`** is in `GET /v1/capacity` with `--vm-memory-snapshots`
+  on. M1 computed it and reported nothing.
+- **Explicit memory checkpoints.** `POST /v1/runs/{id}/checkpoint` with
+  `{"memory": true}` takes a disk snapshot and a memory snapshot of a
+  running VM, uploads both, and advances the record. A second one for
+  the run sooner than `--vm-memory-checkpoint-min` (default 10m) is 429.
+  With `{}` or `{"memory": false}` it takes a disk-only checkpoint at
+  once. After a host is lost a takeover resume comes back from the
+  checkpoint, from memory where the class matches.
+
+### What the fakes could not see
+
+Two defects passed every fake-based test, and on a host each alone would
+have made the feature nothing. Both were found by reading the new code
+against the code it sits beside, and the second was confirmed by the
+first live run before it was fixed.
+
+- **An imported image was sealed into a directory only root can enter.**
+  A stop's image has its directory opened to the VM restored from it
+  (0755: the hypervisor runs as another user, and reads the image through
+  its jail's read-only bind). The import left the directory as it was
+  created, 0700, which `verifyImage` accepts. Every cross-host resume
+  would have fallen back to the disk.
+- **No image from another host could restore.** An image carries the
+  saving VM's `config.json`, whose socket and Landlock paths are under
+  the saving host's runtime directory, named for that daemon's identity.
+  M1 required them under the restoring daemon's own. The first live run
+  resumed from the disk with "is not under this daemon's runtime
+  directory". They may now be under another daemon's runtime directory
+  of the same base, named as a daemon's is. Nothing saved is passed on:
+  both paths are replaced by the restoring VM's, as before. Another
+  base, or a directory not named as a daemon's, is still refused.
+
+The fakes miss both because the fake hypervisor writes no real
+configuration into an image, and reads a sealed one as the daemon.
+
+### Verified
+
+- Every gate of the handoff spec: `gofmt`, build, vet with each build tag
+  on `linux/amd64` and `linux/arm64`, the unit suite, the race suite.
+- **Revert proofs.** Each of these was removed in turn, and a test
+  failed: the host-class check before a fetch; collection's keep rule
+  and its same-round condemnation of an image with its disk snapshot;
+  the download's checks of the run, the tenant, the paired disk snapshot,
+  the expected key and the pinned stream hash; the checkpoint rate
+  limit; the decoder's refusals of an overlapping extent, of one past
+  the logical size, and of bytes after the sentinel; the export's
+  skipping of zero pages; the record's two sections having to agree; the
+  import's checks of the disk GUID, the class, the size and the CPUs;
+  the sealed directory's mode; and the saved-configuration rule. Two
+  checks stand behind one that is tested, and no test isolates them:
+  `DownloadMemory`'s own refusal of a v1 envelope (the store refuses it
+  first), and the fetch's fallback on a download error raised after a
+  complete import.
+- **An M1 test was changed on the branch**,
+  `TestAMemoryImageIsNotResumedAfterTheRunMovedHosts`, to run with two
+  hosts of different classes, which leaves the case R1 is for uncovered.
+  `TestR1ARunComesBackToItsFirstHostFromTheSecondHostsMemory` is that
+  case: a run comes back to a host that keeps an older image of it, and
+  resumes the other host's image, never its own.
+- **Live: `TestVMOffHostMemory`**, on the small bare-metal x86-64 laptop
+  (Pentium Silver N5000, 3.7 GB, eMMC; Debian 13, kernel 6.12.117, ZFS
+  2.3.9, Cloud Hypervisor v54.1, the F1 golden image). Two daemons with
+  two pools on it, one bucket on versitygw 1.11 over loopback, one VM at
+  a time. **PASS** twice in a row with the code as merged (276 s and
+  294 s). The three runs before those failed: twice in the defects above
+  and in the test itself.
+  - A run stopped with its memory on one daemon resumed from that memory
+    on the other: its file, its process, its listening server and its
+    clock were back, the kernel reseeded (0 before, 1 after), and the
+    image is mapped privately over its whole length.
+  - A secret that existed only in a process's environment, so only in
+    the guest's memory, was back after the restore, and is in none of
+    the service's files in the clear.
+  - The imported image: `aes-256-gcm`, read-only, its directory root's
+    with mode 0755 and its three files root's with 0444.
+  - The second daemon stopped that VM with its memory again, and resumed
+    it from its own image (reseeds 1, then 2).
+  - An explicit memory checkpoint of a running VM; a second at once was
+    refused with 429. With the first daemon's host lost, a takeover on
+    the second came back from the checkpoint in memory, as the
+    checkpoint was: a file written after it was not there.
+  - Destroy and one collection left the bucket empty, and the standing
+    pool was as found.
+  - What it cost, on that host and with a 512 MiB guest (not
+    representative, and the disk is an eMMC):
+    - The memory image is 459 MiB in the bucket, in 32 objects: this
+      guest's memory was mostly not zero.
+    - The stop with memory: 35 s, the first on its pool, so the base
+      image went up with it.
+    - The resume on the other daemon: 1m41s and 1m59s. Nearly all of it
+      is the disk chain's restore from the bucket (914 MB in 1m35s), then
+      the memory image's import (about 17 s). The restore itself is
+      short: the hypervisor started in 55 ms, `vm.restore` took 156 ms,
+      `vm.resume` 2 ms, and the agent answered 5.7 s after that.
+    - The explicit memory checkpoint: 17 s, of which the guest was
+      paused 6.1 s and 6.4 s. Its memory image is 456 MiB, its disk
+      3.8 MiB.
+    - The takeover resume from that checkpoint on the other daemon: 28 s
+      and 30 s, about 20 s of it the memory image's import.
+
+### Not run live
+
+- Two physical hosts. The two daemons above share one CPU, kernel,
+  hypervisor and guest kernel, so their classes are equal by
+  construction: a class mismatch is exercised by the unit tests only.
+- Pushed key custody with `memory` objects (the live test runs the
+  legacy format); a hosted S3 service; a host of the runbook's size;
+  arm64, where M1's note stands and no memory image is used.
+
+### Limits, and one open question
+
+- **A missing key is a disk boot, not a 428** (open question). In pushed
+  mode a resume whose disk chain is whole on this host, but whose memory
+  image is under a key the host lacks, boots from the disk and logs why.
+  Correct, and slower. Whether that should answer 428 for the memory
+  alone, so that the key can be supplied, is not decided.
+- A memory image that fails verification after its record is written
+  stays named by the record until the run's next stop or destroy. The
+  disk snapshot is what is durable.
+- Without remote storage a memory checkpoint is kept on its host only,
+  until the run's next checkpoint, stop or destroy, and nothing resumes
+  from it.
+- The checkpoint rate limit is kept in memory: a daemon's restart
+  forgets when a run was last checkpointed.
+- The upload is whole, never incremental, and a checkpoint pauses the
+  guest for the whole memory write (about 6 s for 512 MiB on the
+  laptop's eMMC).
+- A memory image's public section says its ID, run, tenant, paired disk
+  snapshot, sizes and key ID. Its host class, CPUs and stream hash are
+  sealed.
+- An image saved under a runtime base directory other than this
+  daemon's is refused, and the run boots from its disk.

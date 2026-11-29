@@ -89,7 +89,7 @@ Returned by create, stop, resume and fork, and in `GET /v1/runs`.
 | `forkedFrom` | string | Only on a fork |
 | `warm` | object | Only with a warm volume: `{repo, booted, lockHash?, repoDir?}` |
 | `lease` | object | Only while a lease is held: `{holder, generation, expiresAt}` |
-| `remote` | object | Only with remote storage (or when periodic checkpoints ran): `{state?, generation?, snapshot?, local, storedBytes?, uploadMs?, incremental?, durableAt?, lastCheckpoint?, error?}`, `state` one of `pending`, `durable`, `failed`, `superseded`. When periodic disk checkpoints (`--checkpoint-interval`) run on a running run, `lastCheckpoint` reports `{at, snapshot, pauseMs, storedBytes?, incremental?}` |
+| `remote` | object | Only with remote storage (or when periodic checkpoints ran): `{state?, generation?, snapshot?, memorySnapshot?, local, storedBytes?, uploadMs?, incremental?, durableAt?, lastCheckpoint?, error?}`, `state` one of `pending`, `durable`, `failed`, `superseded`. `memorySnapshot` is the name in remote storage of the memory image paired with `snapshot`, when the daemon keeps memory images and the stop uploaded one; a resume on a host of the same `hostClass` restores from it, and any other boots the disk. When checkpoints run on a running run (periodic, or `POST /v1/runs/{id}/checkpoint`), `lastCheckpoint` reports `{at, snapshot, pauseMs, storedBytes?, incremental?, memory?, memoryImage?, memoryStoredBytes?}`; `memory` is `true`, and `memoryImage` names the image, for a memory checkpoint |
 | `access` | object | Only when the daemon has access on (`--access-addr`): `{epoch, ports: [{port, visibility, protocol}], streams}`. See [Access](#access) |
 | `memory` | object | Only when the daemon keeps memory images (`--vm-memory-snapshots`, vm driver), on a stopped run: `{state, image?, paused?, error?}`. `state` is `saved` (there is an image, and `image` names it), `failed` (the stop saved none; `error` says why), `evicted` (there was one and it was dropped, or a resume did not use it; `error` says why) or `none` (there is none and this daemon did not record why). `paused` is `true` while the stopped run's VM is kept paused in place during its `--vm-stop-grace` window (omitted when false or when `--vm-stop-grace` is 0). An image is a cache: a resume that cannot use it boots the disk, as without one |
 | `resumedFrom` | string | Only when the daemon keeps memory images, on a run that daemon resumed: `paused` (the VM was still paused in its `--vm-stop-grace` window and resumed in place, keeping its slot and network), `memory` (the VM was restored from its image) or `disk` (it was booted from its disk snapshot). Absent on a run that was never resumed |
@@ -160,6 +160,19 @@ sets a per-run periodic disk checkpoint cadence on create or fork (0 or
 omitted inherits `--checkpoint-interval`, or the parent's cadence on
 fork). A daemon without `--checkpoint-interval` answers 400 to a
 non-zero `checkpointSec`.
+
+`POST /v1/runs/{id}/checkpoint` takes a checkpoint of a running vm-driver
+run at once, whether or not its disk changed, and returns it as
+`lastCheckpoint` reports one. With `{"memory": true}` it is a memory
+checkpoint: a disk snapshot and a memory snapshot of the running VM (the
+guest is paused for the memory write), both uploaded when the daemon has
+remote storage. It needs `--vm-memory-snapshots` (400 without), and is
+limited to one per run per `--vm-memory-checkpoint-min` (default 10m; a
+sooner one is 429 `too-many-requests`). Without remote storage the
+snapshots stay on the host until the run's next checkpoint, stop or
+destroy, and nothing resumes from them. 409 while the run is stopped,
+busy with a stop, a fork or another checkpoint, or taken over by another
+daemon.
 
 Fork's `count` (> 1; 1 to 16, default 1) and `force: true` need a daemon
 that keeps memory images (`--vm-memory-snapshots`); any other answers 400

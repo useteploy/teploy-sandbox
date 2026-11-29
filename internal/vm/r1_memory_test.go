@@ -813,3 +813,156 @@ func TestAKeyPushToARunningRunKeepsItsMemoryCheckpoint(t *testing.T) {
 	}
 	must(t, a.manager.Destroy(bg, runID))
 }
+
+// After a key is pushed to a running run that has a memory checkpoint,
+// the record is under the new key and the checkpoint's disk and image
+// under the old one. A takeover is led by the record's snapshot pin: it
+// asks for the image under the pin's key, and comes back from memory.
+func TestATakeoverAfterAKeyPushComesBackFromMemory(t *testing.T) {
+	bucket := offhosttest.NewMemory()
+	kms := newTrackedCloudKMS()
+	a := newPushedHost(t, bucket, bucket, "host-a", nil, "")
+	b := newPushedHost(t, bucket, bucket, "host-b", nil, "")
+	keepMemory(t, a.remoteHost)
+	keepMemory(t, b.remoteHost)
+	allBases := mergeBlessed(a.blessed, b.blessed)
+	a.blessed, b.blessed = allBases, allBases
+
+	const tenant = "acme"
+	runID := run.NewULID(time.Now())
+	k1, _ := kms.mint(t, tenant, runID)
+	created, err := a.manager.Create(bg, run.CreateRequest{
+		ID: runID, Image: GoldenImage, Tenant: tenant,
+		Keys: &run.KeyBundle{Hold: copyKey(k1)}, Bases: a.blessed,
+	})
+	must(t, err)
+	a.write(t, created.ID, []byte("state-at-the-memory-checkpoint"))
+	info, err := a.manager.CheckpointExplicit(bg, created.ID, run.CheckpointRequest{Memory: true})
+	must(t, err)
+
+	k2, _ := kms.mint(t, tenant, runID)
+	if _, err := a.manager.PushRunKeys(bg, created.ID, run.PushKeysRequest{Mode: "rotate", Hold: copyKey(k2)}); err != nil {
+		t.Fatalf("key push: %v", err)
+	}
+	after, _, err := a.store.LatestPublic(bg, runID)
+	must(t, err)
+	if after.KID != k2.KID || after.MemorySnapshot != info.MemoryImage {
+		t.Fatalf("after the push: %+v", after)
+	}
+	for range 2 {
+		if _, err := a.store.Collect(bg, 0); err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+	}
+
+	fetched := &memorySpy{Service: b.service}
+	b.manager.OffHost = fetched
+	k3, _ := kms.mint(t, tenant, runID)
+	open1, open2 := kms.byKID[k1.KID], kms.byKID[k2.KID]
+	open1.Run, open2.Run = runID, runID
+	taken, err := b.manager.ResumeWith(bg, runID, run.ResumeRequest{
+		Takeover: true,
+		Keys:     &run.KeyBundle{Hold: copyKey(k3), Open: []run.PushedKey{open2, open1}},
+		Bases:    b.blessed,
+		Expect:   &run.RemoteExpect{Generation: after.Generation, Snapshot: after.Snapshot, KID: k2.KID},
+	})
+	if err != nil {
+		t.Fatalf("takeover after the key push: %v", err)
+	}
+	if taken.ResumedFrom != run.ResumedFromMemory {
+		t.Fatalf("a takeover after a key push came back from %q", taken.ResumedFrom)
+	}
+	if len(fetched.asked) != 1 || fetched.asked[0].ExpectKID != k1.KID || fetched.asked[0].ExpectStreamSHA256 == "" {
+		t.Fatalf("the image was asked for as %+v, want the snapshot pin's key %s and a stream pin", fetched.asked, k1.KID)
+	}
+	must(t, b.manager.Destroy(bg, runID))
+}
+
+// A stop re-keyed keeps the run resumable under the key its record names,
+// and under the old key no longer: whether the image was asked for by
+// itself (the disk and the record move with it) or the disk was, with an
+// image that cannot be used (the image is left, and the resume boots
+// from the disk).
+func TestAStopStaysResumableUnderItsRecordsKeyAfterARekey(t *testing.T) {
+	for name, damaged := range map[string]bool{"the image re-keyed alone": false, "the disk re-keyed with a damaged image": true} {
+		t.Run(name, func(t *testing.T) {
+			bucket := offhosttest.NewMemory()
+			kms := newTrackedCloudKMS()
+			a := newPushedHost(t, bucket, bucket, "host-a", nil, "")
+			keepMemory(t, a.remoteHost)
+			const tenant = "acme"
+			runID := run.NewULID(time.Now())
+			k1, _ := kms.mint(t, tenant, runID)
+			created, err := a.manager.Create(bg, run.CreateRequest{
+				ID: runID, Image: GoldenImage, Tenant: tenant,
+				Keys: &run.KeyBundle{Hold: copyKey(k1)}, Bases: a.blessed,
+			})
+			must(t, err)
+			a.write(t, created.ID, []byte("after-the-rekey"))
+			a.stop(t, created.ID)
+			stopped := a.get(t, created.ID)
+			if stopped.Remote == nil || stopped.Remote.MemorySnapshot == "" {
+				t.Fatalf("the stop: %+v", stopped.Remote)
+			}
+			disk, image := stopped.Remote.Snapshot, stopped.Remote.MemorySnapshot
+			asked := image
+			if damaged {
+				asked = disk
+				prefix := "fleet/v1/snap/" + image + "/"
+				var chunk string
+				must(t, bucket.Walk(bg, prefix, func(o s3.Object) error {
+					if rest := strings.TrimPrefix(o.Key, prefix); strings.Count(rest, "/") == 1 && !strings.HasPrefix(rest, "pin/") && chunk == "" {
+						chunk = o.Key
+					}
+					return nil
+				}))
+				if chunk == "" {
+					t.Fatal("no chunk of the image found")
+				}
+				must(t, bucket.Delete(bg, chunk))
+			}
+			k2, _ := kms.mint(t, tenant, runID)
+			open1 := kms.byKID[k1.KID]
+			open1.Run = runID
+			if _, err := a.manager.RekeySnapshot(bg, asked, run.RekeySnapshotRequest{
+				Tenant: tenant, Keys: &run.KeyBundle{Hold: copyKey(k2), Open: []run.PushedKey{open1}},
+			}); err != nil {
+				t.Fatalf("re-key of %s: %v", asked, err)
+			}
+			record, _, err := a.store.LatestPublic(bg, runID)
+			must(t, err)
+			if record.KID != k2.KID || record.Generation != stopped.Remote.Generation+1 {
+				t.Fatalf("the record after the re-key: %+v", record)
+			}
+			want := run.ResumedFromMemory
+			if damaged {
+				want = run.ResumedFromDisk
+			}
+			h := newPushedHost(t, bucket, bucket, "host-b", nil, "")
+			keepMemory(t, h.remoteHost)
+			h.blessed = mergeBlessed(a.blessed, h.blessed)
+			k3, _ := kms.mint(t, tenant, runID)
+			o1, o2 := kms.byKID[k1.KID], kms.byKID[k2.KID]
+			o1.Run, o2.Run = runID, runID
+			resumed, err := h.manager.ResumeWith(bg, runID, run.ResumeRequest{
+				Keys:   &run.KeyBundle{Hold: copyKey(k3), Open: []run.PushedKey{o2, o1}},
+				Bases:  h.blessed,
+				Expect: &run.RemoteExpect{Generation: record.Generation, Snapshot: record.Snapshot, KID: k2.KID},
+			})
+			if err != nil || resumed.ResumedFrom != want {
+				t.Fatalf("under the record's key: %v (resumed from %q, want %q)", err, resumedFromOf(resumed), want)
+			}
+			if got := h.read(t, created.ID); !bytes.Equal(got, []byte("after-the-rekey")) {
+				t.Fatalf("the resumed run holds %q", got)
+			}
+			must(t, h.manager.Destroy(bg, runID))
+		})
+	}
+}
+
+func resumedFromOf(r *run.Run) string {
+	if r == nil {
+		return ""
+	}
+	return r.ResumedFrom
+}

@@ -123,10 +123,12 @@ func TestRekeyingAStopMovesItsMemoryImageWithIt(t *testing.T) {
 	}
 }
 
-// A stop already under the new key, with its memory image still under the
-// old one (a pass cut short after the disk snapshot moved), is finished
-// by a retried re-key of the stop: the image moves, and the record with
-// it.
+// A stop's disk snapshot under the new key with its memory image still
+// under the old one leaves the record under the old key too: the image's
+// pass answered "pending" (a collection was mid-decision on it). The
+// record never names under the new key an image left under the old one.
+// Once the image can move, a retried re-key of the stop finishes the
+// three.
 func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 	ctx := context.Background()
 	objs := offhosttest.NewMemory()
@@ -146,18 +148,15 @@ func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer k2.Zero()
-	memoryStop(t, store, &k1, runID, diskID, memID, "memory-of-a-cut-short-pass")
-
-	// The pass is cut short once the disk snapshot has moved and before
-	// its record is written.
-	cut := errors.New("cut short after the disk snapshot moved")
-	if _, err := store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour, StepHook: func(step int) error {
-		if step == 7 {
-			return cut
-		}
-		return nil
-	}}); !errors.Is(err, cut) {
-		t.Fatalf("the cut-short pass: %v", err)
+	memoryStop(t, store, &k1, runID, diskID, memID, "memory-of-a-pending-condemnation")
+	// A collection mid-decision on the image: its manifest copied to
+	// "condemned", its deletion not yet decided.
+	raw, err := objs.Get(ctx, store.manifestKey(memID), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.Put(ctx, store.condemnedKey(memID), raw, s3.PutOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	kid := func(id string) string {
 		manifest, _, err := store.Manifest(ctx, id)
@@ -166,22 +165,26 @@ func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 		}
 		return manifest.KID
 	}
+	res, err := store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
+	if err != nil || res.Status != RekeyPending || res.OldKeysRemaining == 0 {
+		t.Fatalf("with a decision pending on the image: %+v, %v", res, err)
+	}
 	record, _, err := store.Latest(ctx, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if kid(diskID) != k2.KID || kid(memID) != k1.KID || record.KID != k1.KID {
-		t.Fatalf("after the cut-short pass: disk %s, memory %s, record %s", kid(diskID), kid(memID), record.KID)
+		t.Fatalf("after the pending pass: disk %s, memory %s, record %s", kid(diskID), kid(memID), record.KID)
 	}
 
-	// Retried: the stop is under the new key already; its image and the
-	// record are moved now.
-	res, err := store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
-	if err != nil {
+	// The decision over: the retried re-key finds the stop moved, moves
+	// the image, and the record with it.
+	if err := objs.Delete(ctx, store.condemnedKey(memID)); err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != RekeyAlready || res.OldKeysRemaining != 0 {
-		t.Fatalf("the retried re-key answered %+v", res)
+	res, err = store.RekeySnapshot(ctx, RekeySnapshotRequest{ID: diskID, NewHold: &k2, Grace: time.Hour})
+	if err != nil || res.Status != RekeyAlready || res.OldKeysRemaining != 0 {
+		t.Fatalf("the retried re-key: %+v, %v", res, err)
 	}
 	record, _, err = store.Latest(ctx, runID)
 	if err != nil {
@@ -194,57 +197,60 @@ func TestARetriedRekeyOfAStopFinishesMovingItsMemoryImage(t *testing.T) {
 
 // In local key custody a bulk re-key mints its own keys: one per run, so
 // a stop's disk snapshot, its memory image and the record naming both end
-// under one key. Minted per object, the record followed whichever was
-// visited last, and a resume, expecting the record's key for the image,
-// was refused it: kept, named and never restored.
+// under one key, whichever of the two the pass visits first. (Minted per
+// object, the record followed whichever was visited last, and a resume,
+// expecting the record's key, was refused the image.)
 func TestABulkRekeyInLocalModeKeepsAStopsDiskMemoryAndRecordUnderOneKey(t *testing.T) {
-	ctx := context.Background()
-	objs := offhosttest.NewMemory()
-	store, _, src := newCustodyMemoryStore(t, objs)
-	const (
-		runID = "01JRVB20000000000000000001"
-		// The image sorts before the disk snapshot, as it does whenever the
-		// disk snapshot is incremental.
-		memID  = "01jrvb20mem000000000000001"
-		diskID = "01jrvb21dsk000000000000001"
-	)
-	k1, err := src.Mint("acme", runID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer k1.Zero()
-	memory := "memory-that-should-survive-a-re-key"
-	uploaded := memoryStop(t, store, &k1, runID, diskID, memID, memory)
+	for name, ids := range map[string][3]string{
+		"the image visited first": {"01JRVB20000000000000000001", "01jrvb20mem000000000000001", "01jrvb21dsk000000000000001"},
+		"the disk visited first":  {"01JRVB20000000000000000001", "01jrvb21mem000000000000001", "01jrvb20dsk000000000000001"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			objs := offhosttest.NewMemory()
+			store, _, src := newCustodyMemoryStore(t, objs)
+			runID, memID, diskID := ids[0], ids[1], ids[2]
+			k1, err := src.Mint("acme", runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k1.Zero()
+			memory := "memory-that-should-survive-a-re-key"
+			uploaded := memoryStop(t, store, &k1, runID, diskID, memID, memory)
 
-	stats, err := store.RekeyBulk(ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
-	if err != nil {
-		t.Fatalf("RekeyBulk: %v", err)
-	}
-	if stats.Rekeyed != 2 || stats.OldKeysRemaining != 0 {
-		t.Fatalf("RekeyBulk: %+v", stats)
-	}
-	kid := func(id string) string {
-		manifest, _, err := store.Manifest(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return manifest.KID
-	}
-	record, _, err := store.Latest(ctx, runID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if record.KID == k1.KID || record.KID != kid(diskID) || record.KID != kid(memID) {
-		t.Fatalf("after the pass: record %s, disk %s, memory %s; was %s", record.KID, kid(diskID), kid(memID), k1.KID)
-	}
-	// A resume, led by the record's key, gets the image.
-	svc := NewService(store, newPool(), Config{Daemon: "host-a"}, quiet())
-	var got bytes.Buffer
-	if err := svc.DownloadMemory(ctx, run.DownloadMemoryRequest{
-		ID: memID, Run: runID, DiskID: diskID, Tenant: "acme",
-		ExpectKID: record.KID, ExpectStreamSHA256: uploaded.StreamSHA256,
-	}, &got); err != nil || got.String() != memory {
-		t.Fatalf("the image the re-keyed record names, to the resume that record leads: %v, %q", err, got.String())
+			stats, err := store.RekeyBulk(ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+			if err != nil {
+				t.Fatalf("RekeyBulk: %v", err)
+			}
+			// The stop's pass moves its image, so the image's own turn
+			// finds it done already; the record is written once.
+			if stats.Rekeyed != 1 || stats.Already != 1 || stats.RecordsRewritten != 1 || stats.OldKeysRemaining != 0 {
+				t.Fatalf("RekeyBulk: %+v", stats)
+			}
+			kid := func(id string) string {
+				manifest, _, err := store.Manifest(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return manifest.KID
+			}
+			record, _, err := store.Latest(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.KID == k1.KID || record.KID != kid(diskID) || record.KID != kid(memID) {
+				t.Fatalf("after the pass: record %s, disk %s, memory %s; was %s", record.KID, kid(diskID), kid(memID), k1.KID)
+			}
+			// A resume, led by the record's key, gets the image.
+			svc := NewService(store, newPool(), Config{Daemon: "host-a"}, quiet())
+			var got bytes.Buffer
+			if err := svc.DownloadMemory(ctx, run.DownloadMemoryRequest{
+				ID: memID, Run: runID, DiskID: diskID, Tenant: "acme",
+				ExpectKID: record.KID, ExpectStreamSHA256: uploaded.StreamSHA256,
+			}, &got); err != nil || got.String() != memory {
+				t.Fatalf("the image the re-keyed record names, to the resume that record leads: %v, %q", err, got.String())
+			}
+		})
 	}
 }
 
@@ -557,5 +563,380 @@ func TestARewrapCarriesAMemoryImage(t *testing.T) {
 	image, _, err := store.Manifest(ctx, memID)
 	if err != nil || image.DiskSnapshot != diskID || image.KID != k1.KID {
 		t.Fatalf("the memory image after the re-wrap: %v, %+v", err, image)
+	}
+}
+
+// keyRig is a store in local key custody, and what its tests keep asking
+// for: an object's key, and a run's record.
+type keyRig struct {
+	ctx   context.Context
+	objs  *offhosttest.Memory
+	store *Store
+	src   *LocalKeySource
+}
+
+func newKeyRig(t *testing.T) *keyRig {
+	t.Helper()
+	objs := offhosttest.NewMemory()
+	store, _, src := newCustodyMemoryStore(t, objs)
+	return &keyRig{ctx: context.Background(), objs: objs, store: store, src: src}
+}
+
+func (r *keyRig) kid(t *testing.T, id string) string {
+	t.Helper()
+	manifest, _, err := r.store.Manifest(r.ctx, id)
+	if err != nil {
+		t.Fatalf("manifest %s: %v", id, err)
+	}
+	return manifest.KID
+}
+
+func (r *keyRig) record(t *testing.T, runID string) *Record {
+	t.Helper()
+	record, _, err := r.store.LatestPublic(r.ctx, runID)
+	if err != nil {
+		t.Fatalf("record %s: %v", runID, err)
+	}
+	return record
+}
+
+// id26 is a snapshot ID of 26 characters from a prefix shorter than that:
+// the repository's IDs are strict about their shape, and a hand-typed one
+// is where these tests went wrong before.
+func id26(prefix, last string) string { return prefix + strings.Repeat("0", 25-len(prefix)) + last }
+
+const (
+	revRun  = "01JREVR0000000000000000001"
+	revDisk = "01jrevrdsk0000000000000001"
+	revMem  = "01jrevrmem0000000000000001"
+)
+
+// What a record's public section names as a stop's memory image is held
+// to what stands. A record that names the stop snapshot itself as its
+// memory image would send the re-key into itself, for an ID whose lock it
+// holds: the named "image" is refused as no image, and the disk snapshot
+// is re-keyed as any other.
+func TestARecordNamingItsDiskAsItsMemoryIsNoLoopForTheRekey(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	k2, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Zero()
+	if _, err := r.store.UploadV2(r.ctx, Manifest{ID: revDisk, Purpose: PurposeStop, Run: revRun, Tenant: "acme", GUID: "42"}, &k1, strings.NewReader("disk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.AdvanceV2(r.ctx, Record{
+		Run: revRun, Generation: 1, State: RecordStopped, Tenant: "acme",
+		Snapshot: revDisk, MemorySnapshot: revDisk, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-a", false); err != nil {
+		t.Skipf("the record writer refuses a record that names its disk as its memory: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the re-key of the disk snapshot: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the re-key did not return: it called itself for the ID whose lock it holds")
+	}
+	// The disk snapshot moved, once, and nothing names it as a memory image
+	// that was followed: the record says what it said, under the new key.
+	if got := r.kid(t, revDisk); got != k2.KID {
+		t.Fatalf("the disk snapshot is under %s, want %s", got, k2.KID)
+	}
+	if record := r.record(t, revRun); record.KID != k2.KID || record.MemorySnapshot != revDisk {
+		t.Fatalf("the record: %+v", record)
+	}
+}
+
+// The memory image of a stop, re-keyed by itself, moves the stop's disk
+// snapshot with it, and the record last: the two are one unit whichever
+// is asked for. (Re-keying the image alone used to move the record and
+// answer that nothing remained, with the disk whole under the old key.)
+func TestRekeyingTheMemoryImageAloneMovesItsDiskSnapshotWithIt(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	k2, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	res, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revMem, NewHold: &k2, Grace: time.Hour})
+	if err != nil {
+		t.Fatalf("re-key of the memory image: %v", err)
+	}
+	record := r.record(t, revRun)
+	if res.Status != RekeyDone || res.OldKeysRemaining != 0 || record.KID != k2.KID || r.kid(t, revDisk) != k2.KID || r.kid(t, revMem) != k2.KID {
+		t.Fatalf("after re-keying the image alone: %+v; record %s, disk %s, image %s (was %s, now %s)",
+			res, record.KID, r.kid(t, revDisk), r.kid(t, revMem), k1.KID, k2.KID)
+	}
+}
+
+// A memory image that cannot be used is no reason to leave a stop half
+// re-keyed. One that is not whole stays under the old key and is counted;
+// one that is gone leaves nothing to count; the disk snapshot and the
+// record move either way, and the route for the disk answers for the disk.
+func TestAMemoryImageThatCannotBeUsedDoesNotStopItsStopReKeying(t *testing.T) {
+	for name, gone := range map[string]bool{"a chunk gone": false, "the image gone": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newKeyRig(t)
+			k1, err := r.src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k1.Zero()
+			k2, err := r.src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k2.Zero()
+			uploaded := memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+			if err := r.objs.Delete(r.ctx, r.store.chunkKey(revMem, uploaded.Attempt, 0)); err != nil {
+				t.Fatal(err)
+			}
+			if gone {
+				if err := r.objs.Delete(r.ctx, r.store.manifestKey(revMem)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour})
+			if err != nil {
+				t.Fatalf("the re-key of the stop: %v", err)
+			}
+			record := r.record(t, revRun)
+			if record.KID != k2.KID || r.kid(t, revDisk) != k2.KID {
+				t.Fatalf("the record %s and the disk %s after the re-key: both were to move to %s", record.KID, r.kid(t, revDisk), k2.KID)
+			}
+			want := 1
+			if gone {
+				want = 0
+			} else if got := r.kid(t, revMem); got != k1.KID {
+				t.Fatalf("the damaged image moved to %s", got)
+			}
+			if res.OldKeysRemaining != want || (want == 1 && !strings.Contains(res.Reason, revMem)) {
+				t.Fatalf("the answer counts %d under the old key (%q), want %d", res.OldKeysRemaining, res.Reason, want)
+			}
+			svc := NewService(r.store, newPool(), Config{Daemon: "host-a"}, quiet())
+			if _, err := svc.RekeySnapshot(r.ctx, revDisk, run.RekeySnapshotRequest{}); errors.Is(err, run.ErrNotFound) {
+				t.Fatalf("the route answers that the disk snapshot is not found: %v", err)
+			}
+		})
+	}
+}
+
+// A run whose newest record is running on another host keeps that record:
+// the objects move under the new key, as a disk snapshot always did, and
+// the one record left under the old key is counted once.
+func TestARekeyLeavesARunningRecordOnAnotherHostAlone(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	k2, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	if err := r.store.AdvanceV2(r.ctx, Record{
+		Run: revRun, Generation: 2, State: RecordRunning, Tenant: "acme",
+		Snapshot: revDisk, MemorySnapshot: revMem, Payload: json.RawMessage(`{"id":"` + revRun + `"}`),
+	}, &k1, "host-b", false); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := r.record(t, revRun)
+	if record.KID != k1.KID || record.State != RecordRunning || record.Generation != 2 {
+		t.Fatalf("the running record was rewritten: %+v", record)
+	}
+	if r.kid(t, revDisk) != k2.KID || r.kid(t, revMem) != k2.KID {
+		t.Fatalf("the objects did not move: disk %s, image %s", r.kid(t, revDisk), r.kid(t, revMem))
+	}
+	if res.OldKeysRemaining != 1 {
+		t.Fatalf("one record is left under the old key, and the answer counts %d (%q)", res.OldKeysRemaining, res.Reason)
+	}
+}
+
+// The image a re-key follows is the one the run's newest record names
+// beside the disk snapshot being re-keyed, no other: a destroyed run's
+// record names none, and an older disk snapshot's re-key does not take
+// an image that pairs with a newer stop.
+func TestARekeyFollowsOnlyTheImageOfTheStopItMoves(t *testing.T) {
+	for name, destroyed := range map[string]bool{"a destroyed run": true, "an older disk snapshot": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newKeyRig(t)
+			k1, err := r.src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k1.Zero()
+			k2, err := r.src.Mint("acme", revRun)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k2.Zero()
+			const older = "01jrevrdsk0000000000000002"
+			memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+			asked := revDisk
+			if destroyed {
+				if err := r.store.AdvanceV2(r.ctx, Record{Run: revRun, Generation: 2, State: RecordDestroyed, Tenant: "acme"}, nil, "host-a", false); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := r.store.UploadV2(r.ctx, Manifest{ID: older, Purpose: PurposeStop, Run: revRun, Tenant: "acme", GUID: "41"}, &k1, strings.NewReader("an older disk")); err != nil {
+					t.Fatal(err)
+				}
+				asked = older
+			}
+			res, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: asked, NewHold: &k2, Grace: time.Hour})
+			if err != nil {
+				t.Fatalf("re-key of %s: %v", asked, err)
+			}
+			if got := r.kid(t, revMem); got != k1.KID {
+				t.Fatalf("the memory image %s was moved to %s by the re-key of %s, which it does not pair with", revMem, got, asked)
+			}
+			if res.OldKeysRemaining != 0 || res.RecordGeneration != 0 {
+				t.Fatalf("the answer: %+v", res)
+			}
+		})
+	}
+}
+
+// An image's upload that finds its own manifest standing (a stop retried
+// after the image went up) answers with the stream hash again: the record
+// it writes has to name a stream a resume will hold the image to.
+func TestARetriedMemoryUploadStillAnswersWithItsStreamHash(t *testing.T) {
+	ctx := context.Background()
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	svc := NewService(r.store, newPool(), Config{Daemon: "host-a"}, quiet())
+	var first string
+	for try := range 2 {
+		res, err := svc.UploadMemory(ctx, run.UploadMemoryRequest{ID: revMem, Run: revRun, DiskID: revDisk, DiskGUID: "42", Tenant: "acme", Key: k1.Wrapped}, strings.NewReader("the-guest-s-memory"))
+		if err != nil {
+			t.Fatalf("upload %d: %v", try, err)
+		}
+		if len(res.StreamSHA256) != 64 {
+			t.Fatalf("upload %d answered with the stream hash %q", try, res.StreamSHA256)
+		}
+		if try == 0 {
+			first = res.StreamSHA256
+		} else if res.StreamSHA256 != first {
+			t.Fatalf("the retried upload answered %s, the first %s", res.StreamSHA256, first)
+		}
+	}
+	// And without key custody.
+	fmk := testKeyring(t, 1)
+	v1 := NewStore(offhosttest.NewMemory(), "fleet", fmk, quiet())
+	v1.ChunkBytes = 4096
+	v1svc := NewService(v1, newPool(), Config{Daemon: "host-a"}, quiet())
+	key, err := fmk.NewKey(revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for try := range 2 {
+		res, err := v1svc.UploadMemory(ctx, run.UploadMemoryRequest{ID: revMem, Run: revRun, DiskID: revDisk, DiskGUID: "42", Key: key.Wrapped}, strings.NewReader("the-guest-s-memory"))
+		if err != nil {
+			t.Fatalf("v1 upload %d: %v", try, err)
+		}
+		if len(res.StreamSHA256) != 64 {
+			t.Fatalf("v1 upload %d answered with the stream hash %q", try, res.StreamSHA256)
+		}
+	}
+}
+
+// A memory image already under the new key, with the stop's record still
+// under the old one (a pass cut short after the image and the disk
+// moved), takes the record with it when its re-key is asked for again.
+func TestARetriedRekeyOfAMemoryImageMovesTheRecordLeftBehind(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	k2, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k2.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	cut := errors.New("cut short before the record was written")
+	if _, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revMem, NewHold: &k2, Grace: time.Hour, StepHook: func(step int) error {
+		if step == 7 {
+			return cut
+		}
+		return nil
+	}}); !errors.Is(err, cut) {
+		t.Fatalf("the cut-short pass: %v", err)
+	}
+	if record := r.record(t, revRun); r.kid(t, revDisk) != k2.KID || r.kid(t, revMem) != k2.KID || record.KID != k1.KID {
+		t.Fatalf("after the cut-short pass: disk %s, image %s, record %s", r.kid(t, revDisk), r.kid(t, revMem), record.KID)
+	}
+	res, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revMem, NewHold: &k2, Grace: time.Hour})
+	if err != nil || res.Status != RekeyAlready || res.OldKeysRemaining != 0 {
+		t.Fatalf("the retried re-key: %+v, %v", res, err)
+	}
+	if record := r.record(t, revRun); record.KID != k2.KID || record.MemorySnapshot != revMem {
+		t.Fatalf("after the retry: %+v", record)
+	}
+}
+
+// A bulk pass by key ID finishes a record its earlier pass left under the
+// old key after both of the stop's objects had moved (a pass cut short
+// before the record was written): nothing under that key is selected any
+// more, so the record itself is what the pass goes by.
+func TestABulkRekeyByKeysFinishesARecordLeftUnderTheOldKey(t *testing.T) {
+	r := newKeyRig(t)
+	k1, err := r.src.Mint("acme", revRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k1.Zero()
+	memoryStop(t, r.store, &k1, revRun, revDisk, revMem, "memory")
+	cut := errors.New("cut short before the record was written")
+	if _, err := r.store.RekeySnapshot(r.ctx, RekeySnapshotRequest{ID: revDisk, Grace: time.Hour, StepHook: func(step int) error {
+		if step == 7 {
+			return cut
+		}
+		return nil
+	}}); !errors.Is(err, cut) {
+		t.Fatalf("the cut-short pass: %v", err)
+	}
+	if record := r.record(t, revRun); record.KID != k1.KID || r.kid(t, revDisk) == k1.KID || r.kid(t, revMem) == k1.KID {
+		t.Fatalf("after the cut-short pass: disk %s, image %s, record %s (old key %s)", r.kid(t, revDisk), r.kid(t, revMem), record.KID, k1.KID)
+	}
+	stats, err := r.store.RekeyBulk(r.ctx, RekeyBulkOptions{KIDs: []string{k1.KID}, Grace: time.Hour})
+	if err != nil {
+		t.Fatalf("RekeyBulk: %v", err)
+	}
+	record := r.record(t, revRun)
+	if stats.OldKeysRemaining != 0 || record.KID == k1.KID || record.KID != r.kid(t, revDisk) || record.KID != r.kid(t, revMem) {
+		t.Fatalf("after the bulk pass: %+v; record %s, disk %s, image %s", stats, record.KID, r.kid(t, revDisk), r.kid(t, revMem))
 	}
 }

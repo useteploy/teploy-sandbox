@@ -2515,7 +2515,7 @@ func (m *Manager) publishSnapshot(ctx context.Context, current *Run, ref string)
 		return answer
 	}
 	delete(m.snapshotNotes, ref)
-	m.keepSnapshotKeyLocked(current.ID, uploaded.Key)
+	m.keepSnapshotKeyLocked(current.ID, current.remoteKey, uploaded.Key)
 	m.mu.Unlock()
 	m.persist()
 	m.log.Info("snapshot is durable off the host", "id", current.ID, "image", ref, "storedBytes", uploaded.StoredBytes, "incremental", uploaded.Incremental, "took", uploaded.Took.String())
@@ -2528,11 +2528,12 @@ func (m *Manager) publishSnapshot(ctx context.Context, current *Run, ref string)
 // keepSnapshotKeyLocked stores a run's wrapped data key on the run when
 // it is new or has changed — a rotation re-wraps on write, and the run's
 // next upload should carry the new spelling, not the retired one.
-func (m *Manager) keepSnapshotKeyLocked(id, key string) {
+// An upload can finish after the run has switched to a different key.
+func (m *Manager) keepSnapshotKeyLocked(id, previous, key string) {
 	if key == "" {
 		return
 	}
-	if live, ok := m.runs[id]; ok && live.remoteKey != key {
+	if live, ok := m.runs[id]; ok && live.remoteKey == previous && live.remoteKey != key {
 		live.remoteKey = key
 	}
 }

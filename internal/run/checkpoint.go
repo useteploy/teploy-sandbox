@@ -334,7 +334,7 @@ func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture
 
 	scheduleNext := func() {
 		m.mu.Lock()
-		if live, exists := m.runs[id]; exists && live.instance == current.instance && live.checkpointInterval > 0 {
+		if live, exists := m.runs[id]; exists && sameVM(live, current) && live.checkpointInterval > 0 {
 			live.nextCheckpointAt = m.now().Add(live.checkpointInterval)
 		}
 		m.mu.Unlock()

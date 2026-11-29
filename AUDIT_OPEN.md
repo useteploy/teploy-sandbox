@@ -5768,6 +5768,36 @@ fleet key" was written for key custody. Refusing would deny the feature
 to a self-hosted daemon without `--remote-kms`, which is how the live
 run below was made.
 
+### Fifth key-custody pass and third data-path re-check
+
+The fifth pass found that a tenant or explicit-ID bulk rekey could select
+the target's current key and leave a stop unmoved. A pass by retiring key
+ID could also select a previously retired key. Bulk rekey now considers
+the disk's key only for an unreadable memory image whose usable disk can
+stay under that key. A disk that fails verification prevents the image
+from moving. Conflict retries keep the destination key and report the
+retry error. Single and bulk responses account for the record and both
+snapshots, including legacy objects and unusable images.
+
+The data-path re-check confirmed the checkpoint's VM identity fence and
+found three related failures. A completed caller snapshot now updates
+the run's wrapped key only if it still matches the key used at upload
+start. A stale checkpoint cannot change a resumed VM's schedule, and a
+late exec or file write cannot release a different Run's reservation.
+Regression tests cover key rotation during upload, checkpoint completion
+after resume and exec completion after takeover.
+
+Two reconcile observations remain open from source review. A reconcile
+can release an exclusive hold by run ID after forgetting its own Run.
+A delayed remote read may also apply an older generation to a running
+Run after its checkpoint advances the record. Both still need
+validation.
+
+The partial pool reclaim test also reproduced an unnecessary eviction
+when free space increased in two steps 300 ms apart. The stop now waits
+for two polling intervals without improvement after seeing progress,
+within the existing settle deadline.
+
 ### The data-path review of PR #30, and what it changed
 
 An independent review (Fable 5.2) found one blocker and three

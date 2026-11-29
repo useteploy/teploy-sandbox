@@ -1689,7 +1689,7 @@ func TestAPairHeldByAnotherPassIsLeftToIt(t *testing.T) {
 	}
 	unlock := r.store.lockRekey(revMem)
 	defer unlock()
-	pair, other, remaining, reason, err := r.store.movePair(r.ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour}, manifest, revDisk, "acme", &k2, false, "")
+	pair, other, remaining, reason, err := r.store.movePair(r.ctx, RekeySnapshotRequest{ID: revDisk, NewHold: &k2, Grace: time.Hour}, manifest, revDisk, "acme", &k2, false, "", &rekeyKeys{})
 	if err != nil || pair != pairPending || other != revMem || remaining != 1 || !strings.Contains(reason, "another pass") {
 		t.Fatalf("the pair held by another pass: %d, %q, %d, %q, %v", pair, other, remaining, reason, err)
 	}

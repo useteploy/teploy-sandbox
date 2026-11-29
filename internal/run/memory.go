@@ -561,35 +561,29 @@ func (m *Manager) hasMemoryImages() bool {
 // holds still: ZFS frees a big dataset over several transaction groups
 // (the pool's `freeing`), so the first reading to move may show only
 // part of what went, and taking the rest as still missing would evict
-// another image for room already on its way. A reading is settled when
-// the next one, a poll later, is no lower, or when the deadline comes.
+// another image for room already on its way. After a decrease, allow
+// two polling intervals for further progress, bounded by the deadline.
 func (m *Manager) memoryRoomShown(ctx context.Context, need, before int64, deadline time.Time) (short int64, moved bool, err error) {
+	var lastDecrease time.Time
+	previous := before
 	for {
 		short, err = m.MemoryImages.MemoryShortBy(ctx, need)
 		if err != nil || short <= 0 {
-			return short, short < before, err
+			return short, moved || short < before, err
 		}
-		if short < before {
+		now := time.Now()
+		if short < previous {
 			moved = true
+			lastDecrease = now
 		}
-		if !time.Now().Before(deadline) {
+		previous = short
+		if !now.Before(deadline) || (moved && now.Sub(lastDecrease) >= 2*memorySettleEvery) {
 			return short, moved, nil
 		}
 		select {
 		case <-ctx.Done():
 			return short, moved, ctx.Err()
-		case <-time.After(memorySettleEvery):
-		}
-		if moved {
-			next, err := m.MemoryImages.MemoryShortBy(ctx, need)
-			if err != nil || next <= 0 || next >= short {
-				if err == nil && next < short {
-					short = next
-				}
-				return short, true, err
-			}
-			// Still going down: the pool is still freeing. Ask again.
-			before = next
+		case <-time.After(min(memorySettleEvery, deadline.Sub(now))):
 		}
 	}
 }

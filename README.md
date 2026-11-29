@@ -555,8 +555,10 @@ with their own WAL recover as they would after a power cut.
 When both `--vm-memory-snapshots` and off-host storage (`--remote-bucket`) are
 configured, a stopped run's sealed memory image is uploaded beside its disk
 snapshot as a sparse extent stream (`SEEK_DATA`/`SEEK_HOLE`, skipping zero
-pages) with snapshot purpose `memory` under the run's current hold key (never
-under the fleet metadata key, never under a `base-` ID). The manifest's public
+pages) with snapshot purpose `memory`. Under key custody (`--remote-kms`) it is
+sealed under the run's current hold key, never under the fleet metadata key
+alone and never under a `base-` ID; without key custody it is sealed as every
+other object of the run is, under a data key that the fleet key wraps. The manifest's public
 section names its paired disk snapshot ID; garbage collection keeps a `memory`
 snapshot only while its paired disk snapshot is kept and the run's newest
 record names it, and condemns it in the same round when the disk snapshot is
@@ -594,6 +596,10 @@ Limits, each recorded in `AUDIT_OPEN.md` (2026-11-28, R1):
 - Without remote storage a memory checkpoint is kept on the host only, until
   the run's next checkpoint, stop or destroy, and nothing resumes from it.
 - The checkpoint rate limit is kept in memory: a daemon restart forgets it.
+
+Every daemon sharing a bucket must run a version with the memory images before
+any of them uploads one: an older one reads neither a `memory` snapshot nor a
+record's `memorySnapshot`, and refuses both as corrupt.
 
 ### Host sizing
 

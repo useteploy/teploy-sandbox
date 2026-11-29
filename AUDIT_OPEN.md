@@ -5466,12 +5466,19 @@ is what was done to it, and what the first live run then found.
   and the stream hash read from the manifest's sealed section. A record
   whose public section and sealed payload disagree names no image.
 - **Keys.** Under key custody a `memory` object is sealed under the run's
-  hold key: never under the fleet key, never under a `base-` ID. A
+  hold key: never under the fleet key alone, never under a `base-` ID.
+  Without key custody it is sealed as every other object of the run is, under
+  a data key that the fleet key wraps (the live run below ran this way).
+  A
   download checks the run, the tenant, the paired disk snapshot, the
   expected key ID and the pinned stream hash before the first chunk.
-  Re-keying, rotation and re-wrapping carry both fields through.
+  Re-keying, rotation and re-wrapping carry both fields through, and a
+  stop's image moves under the same new key as its disk snapshot.
   Adversarial tests 1, 2, 6 and 14 of the key custody design are extended
-  to `memory` objects.
+  to `memory` objects. Every daemon sharing a bucket must run a version
+  with the memory images before any of them uploads one: an older one
+  reads neither a `memory` snapshot nor a record's `memorySnapshot`, and
+  refuses both as corrupt.
 - **Collection.** A `memory` object is kept only while the run's newest
   record names it and its disk snapshot is kept; it is broken when its
   disk snapshot is, and condemned in the round that condemns it.
@@ -5528,17 +5535,22 @@ configuration into an image, and reads a sealed one as the daemon.
 - **Revert proofs.** Each of these was removed in turn, and a test
   failed: the host-class check before a fetch; collection's keep rule
   and its same-round condemnation of an image with its disk snapshot;
-  the download's checks of the run, the tenant, the paired disk snapshot,
-  the expected key and the pinned stream hash; the checkpoint rate
-  limit; the decoder's refusals of an overlapping extent, of one past
-  the logical size, and of bytes after the sentinel; the export's
-  skipping of zero pages; the record's two sections having to agree; the
-  import's checks of the disk GUID, the class, the size and the CPUs;
-  the sealed directory's mode; and the saved-configuration rule. Two
-  checks stand behind one that is tested, and no test isolates them:
-  `DownloadMemory`'s own refusal of a v1 envelope (the store refuses it
-  first), and the fetch's fallback on a download error raised after a
-  complete import.
+  the download's checks of the run, the tenant, the paired disk
+  snapshot, the expected key and the pinned stream hash, and its own
+  refusal of a v1 envelope (for a run still marked legacy, where the
+  store reads one); a manifest planted under an upload's ID; the
+  checkpoint rate limit; the decoder's refusals of an overlapping
+  extent, of one past the logical size, and of bytes after the sentinel;
+  the export's skipping of zero pages; the record's two sections having
+  to agree, and the stream hash it must carry; the import's checks of
+  the disk GUID, the class, the size and the CPUs; the sealed
+  directory's mode; the saved-configuration rule; the format rules of a
+  memory manifest and of a record naming one; the pins a resume passes
+  into its download; and, of the key operations below, each fix.
+  Not isolated by any test: the fetch's fallback on a download error
+  raised after a complete import (a corrupt image fails in the import
+  first); and the bulk re-key's one key per run, which the stop's own
+  pass now also covers.
 - **An M1 test was changed on the branch**,
   `TestAMemoryImageIsNotResumedAfterTheRunMovedHosts`, to run with two
   hosts of different classes, which leaves the case R1 is for uncovered.
@@ -5586,6 +5598,42 @@ configuration into an image, and reads a sealed one as the daemon.
     - The takeover resume from that checkpoint on the other daemon: 28 s
       and 30 s, about 20 s of it the memory image's import.
 
+### The key-custody review of PR #30, and what it changed
+
+An independent review (Fable 5.2, G3) found three defects, each
+reproduced by a failing test and fixed in `internal/offhost/rekey.go`
+and `internal/run/custody.go`:
+
+- **A stop's memory image stayed under the old key when the stop
+  snapshot was re-keyed by itself.** The record moved, the answer said
+  nothing remained under the old key, and the image still decrypted
+  whole for a holder of it. (The bulk route by key ID visits both
+  objects, which is why test 14 did not see it.) The image now moves
+  under the same key before the record does, and the re-key of a stop
+  already moved finishes an image left behind.
+- **A bulk re-key in local key custody minted a key per object.** The
+  record followed the last object visited, and a resume expecting the
+  record's key was refused the image. One key is minted per run.
+- **A key pushed to a running run dropped the memory image from the
+  running record**, so collection took the checkpoint's image for
+  unreferenced. The field is carried.
+
+It also found checks without a test that fails without them; each has
+one (`internal/offhost/memory_review_test.go`, and two tests in
+`internal/vm/r1_memory_test.go`): a manifest planted under a memory
+upload's ID, another tenant's or run's memory under this run's names,
+a v1 memory image of a legacy run, the format rules, a re-wrap carrying
+both fields, the pins a resume passes into its download, and the stream
+hash a sealed payload must carry (it was optional; without it the image
+was downloaded unpinned).
+
+**Open, for the owner:** whether a memory image may be uploaded at all
+without key custody. There it is sealed under a data key the fleet key
+wraps, as the run's disk snapshot is; the design's "never under the
+fleet key" was written for key custody. Refusing would deny the feature
+to a self-hosted daemon without `--remote-kms`, which is how the live
+run below was made.
+
 ### Not run live
 
 - Two physical hosts. The two daemons above share one CPU, kernel,
@@ -5618,3 +5666,51 @@ configuration into an image, and reads a sealed one as the daemon.
   sealed.
 - An image saved under a runtime base directory other than this
   daemon's is refused, and the run boots from its disk.
+
+## 2026-11-28 — the merged work's first live runs: periodic checkpoints, rotation, caller snapshots, off-host, memory resume
+
+The entries above for K2, M2 and W4/C1 each say their work was not run
+live. On the R1 branch (PR #30), with R1 off, the `vmintegration` tests
+that cover them ran on the x86-64 laptop of the earlier entries (Pentium
+Silver N5000, 3.7 GB, eMMC; Debian 13, kernel 6.12.117, ZFS 2.3.9, Cloud
+Hypervisor v54.1, the F1 golden image), one test at a time, against
+versitygw 1.11 on loopback.
+
+| Test | Covers | Result |
+|---|---|---|
+| `TestVMOffHostPeriodicDiskCheckpointAndTakeover` | W4/C1 | PASS twice (140 s, 164 s). Its first live run. |
+| `TestVMKeyRotation` | rotation on a service with conditional writes (K2) | PASS (163 s), on its second run (below). |
+| `TestVMCallerSnapshots` | K2's writes | PASS (190 s). |
+| `TestVMOffHost` | off-host storage end to end | PASS (350 s). |
+| `TestVMMemoryResume` | M1 on the merged `main` | PASS (320 s). |
+
+What they showed beyond the pass:
+
+- A periodic checkpoint's first pass paused the VM for 43 to 54 ms and
+  stored 1.3 MB; after the first daemon's host was lost, the second
+  resumed from it with the same bytes.
+- Restores from the bucket on that host: 333 MB in 18 s, 336 MB in 20 s,
+  1.25 GB in four streams in 58 s. Destroy and one collection took the
+  bucket from 150 objects (1190 MiB) to none.
+- The same-host memory resume: stop with memory 9.1 s (median 7.0 s),
+  resume 4.4 s (median 3.5 s; from the disk 5.1 s). Of a restore, the
+  hypervisor started in 40 ms, `vm.restore` took 124 ms, and the agent
+  answered 4.3 s after.
+
+Two defects in the tests, fixed in PR #30:
+
+- `TestVMOffHostPeriodicDiskCheckpointAndTakeover` received the first
+  daemon's base image on the standing pool and left it there (842 MiB a
+  run). The next test, `TestVMKeyRotation`, took the leftover into its
+  baseline and failed "the standing pool is not as the test found it"
+  when its own reclaim removed it. The rotation's checks had passed. The
+  checkpoint test now clears the pool first and hands it back after, and
+  the clearing is one helper for every off-host test.
+- Its host loss closed the first daemon, which leaves VMs running. The
+  VM stayed in the first daemon's pool until the suite's teardown
+  waited for it to the timeout. `loseHost` now kills such VMs, and that
+  pool is destroyed under a deadline.
+
+Still not run live, for want of a live test: M2's paused grace, and
+pushed key custody (K3, K4), memory images under it included. Nor two
+physical hosts, nor a hosted S3 service.

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -182,7 +183,12 @@ func offHostPoolA(t *testing.T, configB vm.Config) vm.Config {
 	t.Helper()
 	poolFile := envOr("SBX_OFFHOST_POOL_FILE", "/var/tmp/sbx-offhost-pool.img")
 	destroyPool := func() {
-		_ = exec.Command("zpool", "destroy", "-f", offHostPool).Run()
+		// Bounded: a VM left running in the pool holds it, and a destroy
+		// that waited for it would wait for the suite's whole timeout
+		// (seen once: 40 minutes behind a VM a test's host loss left).
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "zpool", "destroy", "-f", offHostPool).Run()
 		_ = os.Remove(poolFile)
 	}
 	destroyPool()
@@ -209,6 +215,29 @@ func offHostPoolA(t *testing.T, configB vm.Config) vm.Config {
 		t.Fatalf("the two golden images are the same snapshot (%s)", a)
 	}
 	return configA
+}
+
+// loseHost is the loss of a daemon's host: its daemon gone, and its VMs
+// with it. Closing a driver leaves its VMs running (a VM outlives the
+// request that made it, and its daemon), and a host that is lost takes
+// them along: without this one stayed in the first daemon's pool and
+// cgroups, and the suite's teardown waited for it.
+func loseHost(t *testing.T, d *offHostDaemon) {
+	t.Helper()
+	if err := d.driver.Close(context.Background()); err != nil {
+		t.Logf("%s close: %v", d.name, err)
+	}
+	owner := filepath.Dir(d.config.MachineRunDir("x"))
+	for _, pid := range hypervisorProcesses(t, owner) {
+		if n, err := strconv.Atoi(pid); err == nil {
+			_ = syscall.Kill(n, syscall.SIGKILL)
+		}
+	}
+	for until := time.Now().Add(30 * time.Second); len(hypervisorProcesses(t, owner)) > 0; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("hypervisor processes of %s outlive their lost host: %v", d.name, hypervisorProcesses(t, owner))
+		}
+	}
 }
 
 // thisTestsBase is the name the standing pool gives the base image it

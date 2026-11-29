@@ -58,6 +58,16 @@ const keeperAlive = `p="$(cat ` + keeperPID + ` 2>/dev/null)" && [ -n "$p" ] && 
 const keeperSecret = `p="$(cat ` + keeperPID + ` 2>/dev/null)"; tr "\000" "\n" < "/proc/$p/environ" 2>/dev/null | sed -n 's/^KEEPER_SECRET=//p'
 `
 
+// says logs the daemon's lines that carry any of the fields.
+func says(t *testing.T, d *offHostDaemon, fields ...string) {
+	t.Helper()
+	for _, line := range strings.Split(d.logs.String(), "\n") {
+		if slices.ContainsFunc(fields, func(field string) bool { return strings.Contains(line, field) }) {
+			t.Logf("%s: %s", d.name, strings.TrimSpace(line))
+		}
+	}
+}
+
 // asMemoryRig is an off-host daemon as the memory suite's helpers read
 // one: its manager and its config, with no log of its own.
 func asMemoryRig(d *offHostDaemon) *memoryRig {
@@ -209,9 +219,15 @@ func TestVMOffHostMemory(t *testing.T) {
 		t.Fatalf("the stop uploaded no memory image: %+v\n%s", stopped.Remote, a.logs.String())
 	}
 	memory := stopped.Remote.MemorySnapshot
-	if held := bucketKeys("v1/snap/" + memory + "/"); len(held) < 2 {
+	held := bucketKeys("v1/snap/" + memory + "/")
+	if len(held) < 2 {
 		t.Fatalf("the bucket holds %d objects of the memory image %s", len(held), memory)
 	}
+	var memoryBytes int64
+	for _, object := range held {
+		memoryBytes += object.Size
+	}
+	t.Logf("the memory image of a 512 MiB guest in the bucket: %d objects, %.1f MiB", len(held), float64(memoryBytes)/(1<<20))
 
 	began = time.Now()
 	resumed, err := b.manager.Resume(ctx, id, 0)
@@ -261,11 +277,7 @@ func TestVMOffHostMemory(t *testing.T) {
 		t.Logf("SBX_S3_TEST_DATA is not set: the bucket's files were not searched for the secret in the clear")
 	}
 	t.Logf("stop with memory, and its upload: %s; resume from memory on another daemon: %s", stopTook.Round(time.Millisecond), resumeTook.Round(time.Millisecond))
-	for _, line := range strings.Split(b.logs.String(), "\n") {
-		if strings.Contains(line, "vm memory image imported") {
-			t.Logf("memory-b log: %s", line)
-		}
-	}
+	says(t, b, "vm restore steps", "vm memory image imported", "snapshot restored from remote storage")
 
 	// --- the second daemon saves that VM, restored from an imported
 	// image, with its memory again.
@@ -305,6 +317,10 @@ func TestVMOffHostMemory(t *testing.T) {
 		t.Fatalf("explicit memory checkpoint: %+v, %v\n%s", checkpoint, err, a.logs.String())
 	}
 	checkpointTook := time.Since(began)
+	var checkpointMemoryBytes int64
+	for _, object := range bucketKeys("v1/snap/" + checkpoint.MemoryImage + "/") {
+		checkpointMemoryBytes += object.Size
+	}
 	a.exec(t, id, "echo after-the-checkpoint > /work/later", 30*time.Second)
 	if _, err := a.manager.CheckpointExplicit(ctx, id, run.CheckpointRequest{Memory: true}); !errors.Is(err, run.ErrTooManyRequests) {
 		t.Fatalf("a second memory checkpoint at once: %v, want %v", err, run.ErrTooManyRequests)
@@ -314,9 +330,7 @@ func TestVMOffHostMemory(t *testing.T) {
 	}
 
 	// The first daemon is lost: its daemon gone, its VM with it.
-	if err := a.driver.Close(ctx); err != nil {
-		t.Logf("memory-a close: %v", err)
-	}
+	loseHost(t, a)
 	aClosed = true
 	began = time.Now()
 	resumed, err = b.manager.ResumeWith(ctx, id, run.ResumeRequest{Takeover: true})
@@ -332,8 +346,9 @@ func TestVMOffHostMemory(t *testing.T) {
 	if !strings.Contains(got.stdout, "keeper-alive") || !strings.Contains(got.stdout, secret) || strings.Contains(got.stdout, "after-the-checkpoint") {
 		t.Fatalf("after the takeover: %+v", got)
 	}
-	t.Logf("explicit memory checkpoint: %s (the VM paused %d ms); takeover resume from it on another daemon: %s",
-		checkpointTook.Round(time.Millisecond), checkpoint.PauseMs, takeoverTook.Round(time.Millisecond))
+	says(t, b, "vm restore steps", "vm memory image imported", "snapshot restored from remote storage")
+	t.Logf("explicit memory checkpoint of the same guest: %s, of which the VM was paused %d ms (its memory image in the bucket: %.1f MiB; its disk: %s); takeover resume from it on another daemon: %s",
+		checkpointTook.Round(time.Millisecond), checkpoint.PauseMs, float64(checkpointMemoryBytes)/(1<<20), mib(checkpoint.StoredBytes), takeoverTook.Round(time.Millisecond))
 	if err := b.manager.Destroy(ctx, id); err != nil {
 		t.Fatalf("destroy on the second daemon: %v", err)
 	}

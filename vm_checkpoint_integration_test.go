@@ -96,8 +96,8 @@ func TestVMOffHostPeriodicDiskCheckpointAndTakeover(t *testing.T) {
 	t.Logf("live checkpoint 1: snapshot=%s pauseMs=%d storedBytes=%d incremental=%t",
 		cp1.Snapshot, cp1.PauseMs, cp1.StoredBytes, cp1.Incremental)
 
-	// Simulate sudden host A loss (close driver without stopping runs).
-	_ = hostA.driver.Close(ctx)
+	// Sudden host A loss: its daemon gone, and its VM with it.
+	loseHost(t, hostA)
 	aClosed = true
 
 	resumed, err := hostB.manager.ResumeWith(ctx, created.ID, run.ResumeRequest{Takeover: true})

@@ -579,7 +579,9 @@ condemned.
 - **Explicit memory checkpoints:** `POST /v1/runs/{id}/checkpoint` with
   `{"memory": true}` captures a paired disk+memory checkpoint of a running VM
   (never periodic), rate-limited per run by `--vm-memory-checkpoint-min`
-  (`SBX_VM_MEMORY_CHECKPOINT_MIN`, default `10m`; excess calls answer 429).
+  (`SBX_VM_MEMORY_CHECKPOINT_MIN`, default `10m`; excess calls answer 429; after
+  a failed attempt the next is allowed after a tenth of that). The guest is
+  paused while its memory is written.
   With `--vm-memory-snapshots` off or under the Docker driver, `{memory: true}`
   answers 400. With `{}` or `{"memory": false}` it takes a disk-only checkpoint
   at once. After a host is lost, `resume {takeover: true}` comes back from the
@@ -588,7 +590,9 @@ condemned.
 Limits, each recorded in `AUDIT_OPEN.md` (2026-11-28, R1):
 
 - A memory upload that fails never fails the stop: the run is durable without
-  memory, and resumes from its disk.
+  memory, and resumes from its disk. An image's upload has a quarter of a
+  publish's deadline of its own, so one that hangs cannot cost the stop its
+  record.
 - Under pushed key custody, a resume that lacks the memory image's key boots
   from the disk and logs why; it does not answer 428 for the memory alone.
 - A memory checkpoint pauses the guest for the whole memory write, and its

@@ -168,7 +168,11 @@ checkpoint: a disk snapshot and a memory snapshot of the running VM (the
 guest is paused for the memory write), both uploaded when the daemon has
 remote storage. It needs `--vm-memory-snapshots` (400 without), and is
 limited to one per run per `--vm-memory-checkpoint-min` (default 10m; a
-sooner one is 429 `too-many-requests`). Without remote storage the
+sooner one is 429 `too-many-requests`, except that after a failed attempt
+the next is allowed after a tenth of the window). A checkpoint's record is
+written only for the VM the checkpoint was taken of: one whose run was
+stopped and resumed while its upload was in flight answers 409 and writes
+none. Without remote storage the
 snapshots stay on the host until the run's next checkpoint, stop or
 destroy, and nothing resumes from them. 409 while the run is stopped,
 busy with a stop, a fork or another checkpoint, or taken over by another

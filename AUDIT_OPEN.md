@@ -5547,10 +5547,18 @@ configuration into an image, and reads a sealed one as the daemon.
   directory's mode; the saved-configuration rule; the format rules of a
   memory manifest and of a record naming one; the pins a resume passes
   into its download; and, of the key operations below, each fix.
-  Not isolated by any test: the fetch's fallback on a download error
-  raised after a complete import (a corrupt image fails in the import
-  first); and the bulk re-key's one key per run, which the stop's own
-  pass now also covers.
+  Not isolated by any test, each a second line behind one that is
+  tested: the fetch's fallback on a download error raised after a
+  complete import (a corrupt image fails in the import first); the
+  resume's and the disk-only checkpoint's clearing of the registry's word
+  for an image (a stop clears it too); the release of a checkpoint's
+  local image at a stop and at the next checkpoint (another path releases
+  it there first); the give-back's carrying of `memorySnapshot` (no
+  failed resume is made in a test after the claim); a pinned image's not
+  being condemned with its disk snapshot (a pinned image's disk is
+  referenced whenever the image is worth reading); and the bulk re-key's
+  one key per run, which keeps a pass from transcoding an image twice
+  rather than keeping anything safe.
 - **An M1 test was changed on the branch**,
   `TestAMemoryImageIsNotResumedAfterTheRunMovedHosts`, to run with two
   hosts of different classes, which leaves the case R1 is for uncovered.
@@ -5627,12 +5635,86 @@ both fields, the pins a resume passes into its download, and the stream
 hash a sealed payload must carry (it was optional; without it the image
 was downloaded unpinned).
 
+A second pass found four defects in that fix, each reproduced:
+
+- **A damaged or missing memory image stranded the stop half
+  re-keyed.** The disk snapshot had moved, the record stayed under the
+  old key, and every retry failed the same way.
+- **The image re-keyed by itself moved the record without the disk.**
+- **An image whose pass answered pending or conflicted did not hold the
+  record back:** the record went under the new key naming an image under
+  the old one.
+- **A record naming the disk snapshot as its memory image sent the
+  re-key into itself**, for an ID whose lock it held.
+
+The rule now, in `movePair` (`internal/offhost/rekey.go`): the disk
+snapshot and the memory image of one stop move together, whichever is
+asked for, and the other one first, so that a failure there leaves the
+asked-for snapshot where it is. An image that cannot be used is no
+reason to stop: it is left where it is and counted while its manifest
+stands, as a resume leaves it for the disk. The record moves last, and
+only once both objects are under the new key. What a record names as a
+stop's image is held to what stands: a memory image pairing with that
+disk snapshot, never the snapshot itself. A bulk pass by key ID also
+goes by records still under an old key, so a pass cut short between
+its objects' move and the record's is finished by the next one.
+
 **Open, for the owner:** whether a memory image may be uploaded at all
 without key custody. There it is sealed under a data key the fleet key
 wraps, as the run's disk snapshot is; the design's "never under the
 fleet key" was written for key custody. Refusing would deny the feature
 to a self-hosted daemon without `--remote-kms`, which is how the live
 run below was made.
+
+### The data-path review of PR #30, and what it changed
+
+An independent review (Fable 5.2) found one blocker and three
+should-fixes, three reproduced by failing tests; all are fixed.
+
+- **Blocker: a checkpoint's record could land over a later stop's.**
+  The guard before a checkpoint's record is written asked whether the
+  run was still running the same container, by a name a VM driver reuses
+  after a stop and a resume. So a checkpoint's upload in flight, the run
+  stopped and resumed on the same host, the upload ending: its record,
+  naming the checkpoint's older disk and memory, overwrote the stop's.
+  A takeover then came back from memory with the data of before the
+  stop, and the stop's snapshot was left for collection. The disk-only
+  form is on `main` since W4/C1 (the periodic checkpointer), reachable
+  on request through this PR's route. Every such guard now also holds
+  the run's container generation, which every stop advances.
+  **Worth an owner's attention: `main` carries the periodic form until
+  this merges, behind `--checkpoint-interval`.**
+- **A memory upload sat under the publish's one deadline.** One that
+  hung or ran out of time took the record's write with it: the stop was
+  not durable although its disk snapshot was in the bucket. An image's
+  upload, and its download on a resume, now have a quarter of a
+  publish's deadline of their own (never under a second).
+- **The explicit memory checkpoint charged its rate limit at capture**,
+  so a failure after that left 429 for the whole window. A failed
+  attempt is allowed again after a tenth of it, and still not at once.
+- **When a stop's record already stood** (a lost reply, or another
+  daemon's of the same stop), the registry took the attempt's memory
+  result rather than the record's.
+
+Also from that review, tests for checks that had none failing without
+them (`internal/vm/r1_review_test.go`, and more in
+`internal/offhost/memory_review_test.go`): an upload takes a manifest
+already standing under its image's ID only when it pairs with the disk
+snapshot asked for; collection keeps a memory image only beside the disk
+snapshot it pairs with; a record written while a collection reads keeps
+the image it names; a memory image uploaded while a collection reads
+keeps the disk snapshot it pairs with; a stop drops the registry's word
+of an earlier image; a destroy releases a checkpoint's local image; a
+takeover's running record still names the stop's image, so a second
+takeover comes back from it; and an import asks a pool below its reserve
+for nothing.
+
+Left as limits: a resume that is refused for capacity has fetched the
+image first (it is destroyed then); a hung image download holds a resume
+for a quarter of a publish's deadline, where the disk could boot at
+once; and a local image record that cannot be used (a wrong key, a
+corrupt image) is tried before the remote one, which is fetched only
+when no local record exists.
 
 ### Not run live
 

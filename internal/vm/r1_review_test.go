@@ -9,7 +9,11 @@ package vm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -362,4 +366,132 @@ func TestAStopWhoseRecordAlreadyStandsTakesItsWordForTheMemory(t *testing.T) {
 		t.Fatalf("the run's records in the bucket: %d (%v), want the one", len(listed), err)
 	}
 	must(t, a.manager.Destroy(bg, created.ID))
+}
+
+// registryEntry is a run's entry in the daemon's registry file.
+func registryEntry(t *testing.T, stateDir, id string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(stateDir, "runs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registry struct {
+		Runs []map[string]any `json:"runs"`
+	}
+	if err := json.Unmarshal(raw, &registry); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range registry.Runs {
+		if entry["id"] == id {
+			return entry
+		}
+	}
+	t.Fatalf("run %s is not in the registry", id)
+	return nil
+}
+
+// A stop drops the registry's word of the memory image an earlier
+// checkpoint left: the stop's record names the stop's own image, or none.
+// (Seen with storage refusing the stop's own upload, so that nothing
+// newer replaces the checkpoint's word.)
+func TestAStopDropsTheWordOfAnEarlierMemoryImage(t *testing.T) {
+	a := newHost(t, offhosttest.NewMemory(), "host-a", nil)
+	keepMemory(t, a)
+	created := a.startRun(t, []byte("state"))
+	if _, err := a.manager.CheckpointExplicit(bg, created.ID, run.CheckpointRequest{Memory: true}); err != nil {
+		t.Fatalf("memory checkpoint: %v", err)
+	}
+	latest, err := a.service.Latest(bg, created.ID)
+	must(t, err)
+	if latest.MemorySnapshot == "" {
+		t.Fatalf("the memory checkpoint's record names no image: %+v", latest)
+	}
+	// Storage refuses the stop's own upload.
+	bucket := a.bucket
+	bucket.SetFail(func(op, key string) error { return errors.New("storage is down") })
+	defer bucket.SetFail(nil)
+	if _, err := a.manager.Stop(bg, created.ID); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if _, has := registryEntry(t, a.stateDir, created.ID)["remoteMemory"]; has {
+		t.Fatal("after the stop the registry still names the earlier checkpoint's memory image")
+	}
+}
+
+// The memory image a checkpoint keeps on the host goes when it is of no
+// more use: at a stop (the stop saves its own), at a destroy, and at the
+// next memory checkpoint.
+func TestACheckpointsLocalImageGoesWhenItIsOfNoMoreUse(t *testing.T) {
+	for name, act := range map[string]func(t *testing.T, a *remoteHost, id string) int{
+		"at a stop": func(t *testing.T, a *remoteHost, id string) int {
+			a.stop(t, id)
+			return 1
+		},
+		"at a destroy": func(t *testing.T, a *remoteHost, id string) int {
+			must(t, a.manager.Destroy(bg, id))
+			return 0
+		},
+		"at the next memory checkpoint": func(t *testing.T, a *remoteHost, id string) int {
+			later := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC).Add(11 * time.Minute)
+			a.manager.SetClock(func() time.Time { return later })
+			if _, err := a.manager.CheckpointExplicit(bg, id, run.CheckpointRequest{Memory: true}); err != nil {
+				t.Fatalf("the next memory checkpoint: %v", err)
+			}
+			return 1
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newHost(t, offhosttest.NewMemory(), "host-a", nil)
+			keepMemory(t, a)
+			a.manager.SetClock(func() time.Time { return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC) })
+			created := a.startRun(t, []byte("state"))
+			if _, err := a.manager.CheckpointExplicit(bg, created.ID, run.CheckpointRequest{Memory: true}); err != nil {
+				t.Fatalf("memory checkpoint: %v", err)
+			}
+			kept := a.imageIDs()
+			if len(kept) != 1 {
+				t.Fatalf("the checkpoint keeps images %v, want its one", kept)
+			}
+			want := act(t, a, created.ID)
+			left := slices.DeleteFunc(slices.Clone(a.imageIDs()), func(id string) bool { return id == kept[0] })
+			if len(left) != want || (want == 0 && len(a.imageIDs()) != 0) {
+				t.Fatalf("images after: %v, want the checkpoint's %v gone and %d other", a.imageIDs(), kept, want)
+			}
+		})
+	}
+}
+
+// A takeover claims the run with a running record that still names the
+// stop's memory image, so that a second takeover comes back from it too.
+func TestATakeoverKeepsTheMemoryImageInTheRunningRecord(t *testing.T) {
+	bucket := offhosttest.NewMemory()
+	a, b, c := newHost(t, bucket, "host-a", nil), newHost(t, bucket, "host-b", nil), newHost(t, bucket, "host-c", nil)
+	keepMemory(t, a)
+	keepMemory(t, b)
+	keepMemory(t, c)
+	created := a.startRun(t, []byte("kept-through-two-takeovers"))
+	stopped := a.stop(t, created.ID)
+	image := stopped.Remote.MemorySnapshot
+	if image == "" {
+		t.Fatalf("the stop uploaded no memory image: %+v", stopped.Remote)
+	}
+	// Host a is lost (its daemon gone, its VM with it): b takes the run over.
+	taken, err := b.manager.ResumeWith(bg, created.ID, run.ResumeRequest{Takeover: true})
+	if err != nil {
+		t.Fatalf("the first takeover: %v", err)
+	}
+	running, err := b.service.Latest(bg, created.ID)
+	must(t, err)
+	if running.State != run.RecordRunning || running.MemorySnapshot != image {
+		t.Fatalf("the running record after the first takeover: %+v (resumed from %q)", running, taken.ResumedFrom)
+	}
+	// And then host b.
+	again, err := c.manager.ResumeWith(bg, created.ID, run.ResumeRequest{Takeover: true})
+	if err != nil {
+		t.Fatalf("the second takeover: %v", err)
+	}
+	if again.ResumedFrom != run.ResumedFromMemory || !bytes.Equal(c.read(t, created.ID), []byte("kept-through-two-takeovers")) {
+		t.Fatalf("the second takeover resumed from %q with %q", again.ResumedFrom, c.read(t, created.ID))
+	}
+	must(t, c.manager.Destroy(bg, created.ID))
 }

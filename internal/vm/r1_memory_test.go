@@ -575,6 +575,22 @@ func TestR1AnImportIsRefusedBeforeThePoolIsAsked(t *testing.T) {
 		}
 	}
 
+	// And with the pool below its reserve nothing is asked for either: the
+	// room is checked after the image is held to the run, and before the pool.
+	a.zfs.mu.Lock()
+	room := a.zfs.available
+	a.zfs.available = 1 << 30
+	a.zfs.mu.Unlock()
+	if _, err := a.driver.ImportMemory(bg, created.ID, snapshot, record.MemoryMB, record.CPUs, bytes.NewReader(full)); err == nil || !strings.Contains(err.Error(), "below its reserve") {
+		t.Fatalf("with the pool below its reserve the import answered %v", err)
+	}
+	if ids := a.imageIDs(); !slices.Equal(ids, before) {
+		t.Fatalf("with the pool below its reserve the pool was asked for an image: %v, want %v", ids, before)
+	}
+	a.zfs.mu.Lock()
+	a.zfs.available = room
+	a.zfs.mu.Unlock()
+
 	imported, err := a.driver.ImportMemory(bg, created.ID, snapshot, record.MemoryMB, record.CPUs, bytes.NewReader(full))
 	must(t, err)
 	if imported.ID == record.ID || imported.Disk != record.Disk || imported.Class != record.Class || imported.Key == "" {

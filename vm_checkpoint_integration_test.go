@@ -55,7 +55,11 @@ func TestVMOffHostPeriodicDiskCheckpointAndTakeover(t *testing.T) {
 	}
 
 	configB := vmTestConfig(t)
+	standingPoolCleared(t, configB)
 	configA := offHostPoolA(t, configB)
+	// The second daemon receives the first's base image for its restore:
+	// the pool is handed back without it.
+	standingPoolAsFound(t, configB.Pool, thisTestsBase(t, configB, configA))
 
 	hostA := startOffHostDaemon(t, "ckpt-a", configA, objects, prefix, master, nil, func(m *run.Manager) {
 		m.CheckpointInterval = time.Minute
@@ -116,5 +120,8 @@ func TestVMOffHostPeriodicDiskCheckpointAndTakeover(t *testing.T) {
 	}
 	if err := hostB.manager.Destroy(ctx, created.ID); err != nil {
 		t.Fatalf("destroy on host B: %v", err)
+	}
+	if err := hostB.driver.Transfer().Reclaim(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

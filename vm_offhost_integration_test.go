@@ -248,6 +248,25 @@ func thisTestsBase(t *testing.T, configB, configA vm.Config) string {
 	return configB.Pool + "/teploy-base-" + zfsCommand(t, "zfs", "get", "-Hp", "-o", "value", "guid", configA.Golden)
 }
 
+// standingPoolCleared makes the standing pool what a fresh host's is,
+// for a test that takes its baseline of it afterwards. The sweep removes
+// what a registry names, and snapshot and base volumes named by
+// registries that no longer exist anywhere are destroyed by hand (the
+// driver's documented stance: those volumes are the caller's). A failed
+// earlier run leaves such orphans, and so does a test that receives a
+// base image and does not hand the pool back.
+func standingPoolCleared(t *testing.T, config vm.Config) {
+	t.Helper()
+	newVMManager(t, config, t.TempDir())
+	for _, kind := range []string{"teploy-snap-", "teploy-base-"} {
+		for _, name := range strings.Fields(zfsCommand(t, "zfs", "list", "-H", "-r", "-o", "name", config.Pool)) {
+			if idx := strings.Index(name, "/"+kind); idx >= 0 {
+				zfsCommand(t, "zfs", "destroy", "-R", name)
+			}
+		}
+	}
+}
+
 // standingPoolAsFound fails the test, once everything else of it has
 // ended, when the standing pool does not list what it did when this was
 // called: a base image received from the first daemon (842 MiB on the
@@ -320,22 +339,10 @@ func TestVMOffHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The second daemon is the suite's usual one: the standing pool.
+	// The second daemon is the suite's usual one: the standing pool,
+	// cleared, for the baseline.
 	configB := vmTestConfig(t)
-	// Clear what an aborted attempt left, then take the baseline.
-	newVMManager(t, configB, t.TempDir())
-	// The sweep removes what a registry names, and snapshot and base
-	// volumes are named by registries that no longer exist anywhere: a
-	// FAILED earlier run of this suite leaves orphans nothing collects
-	// (the driver's documented stance: those volumes are the caller's).
-	// A fresh host has none; make this one match.
-	for _, kind := range []string{"teploy-snap-", "teploy-base-"} {
-		for _, name := range strings.Fields(zfsCommand(t, "zfs", "list", "-H", "-r", "-o", "name", configB.Pool)) {
-			if idx := strings.Index(name, "/"+kind); idx >= 0 {
-				zfsCommand(t, "zfs", "destroy", "-R", name)
-			}
-		}
-	}
+	standingPoolCleared(t, configB)
 	baselineB := poolListing(t, configB.Pool)
 
 	configA := offHostPoolA(t, configB)
@@ -846,7 +853,7 @@ func TestVMKeyRotation(t *testing.T) {
 	// reaches every config otherwise): the pool tests are the pool
 	// coverage, and this suite's host is small.
 	configB.Warm = vm.WarmConfig{}
-	newVMManager(t, configB, t.TempDir())
+	standingPoolCleared(t, configB)
 	configA := offHostPoolA(t, configB)
 	standingPoolAsFound(t, configB.Pool, thisTestsBase(t, configB, configA))
 
@@ -992,7 +999,7 @@ func TestVMCallerSnapshots(t *testing.T) {
 	// reaches every config otherwise): the pool tests are the pool
 	// coverage, and this suite's host is small.
 	configB.Warm = vm.WarmConfig{}
-	newVMManager(t, configB, t.TempDir())
+	standingPoolCleared(t, configB)
 	configA := offHostPoolA(t, configB)
 	standingPoolAsFound(t, configB.Pool, thisTestsBase(t, configB, configA))
 

@@ -145,15 +145,8 @@ func TestVMOffHostMemory(t *testing.T) {
 			t.Errorf("the standing pool is not as the test found it:\n%v\nwant\n%v", got, baseline)
 		}
 	})
-	// Clear what an aborted attempt left (as TestVMOffHost does).
-	newVMManager(t, config, t.TempDir())
-	for _, kind := range []string{"teploy-snap-", "teploy-base-"} {
-		for _, name := range strings.Fields(zfsCommand(t, "zfs", "list", "-H", "-r", "-o", "name", config.Pool)) {
-			if idx := strings.Index(name, "/"+kind); idx >= 0 {
-				zfsCommand(t, "zfs", "destroy", "-R", name)
-			}
-		}
-	}
+	// Clear what an aborted attempt left.
+	standingPoolCleared(t, config)
 	if poolListing(t, config.Pool) != nil && slices.Contains(poolListing(t, config.Pool), config.Pool+"/teploy-img-vmtest") {
 		t.Fatalf("%s is in the pool before the test: a previous attempt left it", config.Pool+"/teploy-img-vmtest")
 	}

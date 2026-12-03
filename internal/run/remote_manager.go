@@ -185,6 +185,7 @@ func (m *Manager) publishHeld(ctx context.Context, id string) error {
 	}
 	snapshot, base, key, generation := live.snapshot, live.base, live.remoteKey, live.remoteGen
 	tenant, bases := live.tenant, cloneBases(live.remoteBases)
+	localMem := live.memory
 	local := live.Remote == nil || live.Remote.Local
 	previous := ""
 	if live.Remote != nil && live.Remote.State == RemoteFailed {
@@ -201,13 +202,42 @@ func (m *Manager) publishHeld(ctx context.Context, id string) error {
 	// accepted is a record of this same stop that advanceStopped found
 	// already written and took as this publish's (nil: it wrote its own).
 	var accepted *RemoteRecord
+	var remoteMem *RemoteMemoryMeta
+	memSnapID := ""
 	if err == nil {
 		key = uploaded.Key
-		generation, key, reason, accepted, err = m.advanceStopped(ctx, id, generation, snapshot, payload, key, tenant)
+		if localMem != nil && m.remoteMemoryKeeper() != nil && m.offHostMemory() != nil {
+			uploadedMem, memErr := m.uploadMemoryImage(ctx, id, snapshot, uploaded.ID, key, tenant, localMem)
+			if memErr != nil {
+				m.log.Warn("off-host memory image upload failed; continuing disk-only publish", "id", id, "image", localMem.ID, "error", memErr)
+			} else if uploadedMem != nil {
+				remoteMem = uploadedMem
+				memSnapID = uploadedMem.ID
+				payload = withRemoteMemoryPayload(payload, remoteMem)
+			}
+		}
+		generation, key, reason, accepted, err = m.advanceStopped(ctx, id, generation, snapshot, memSnapID, payload, key, tenant)
+		if accepted != nil {
+			// The record that stands is one this publish did not write:
+			// its word on the memory is the registry's, not this attempt's.
+			// Else the registry would name an image the record does not
+			// (one collection then takes), or miss one it does.
+			memSnapID, remoteMem = accepted.MemorySnapshot, nil
+			if named := recordMemoryOf(accepted.Payload); named != nil && named.ID == memSnapID {
+				remoteMem = named
+			}
+		}
 	}
 	if err == nil {
 		// Named by its record now. Whole, still, with all it builds on?
 		err = m.OffHost.Verify(ctx, snapshot)
+		if err == nil && memSnapID != "" {
+			if ohm := m.offHostMemory(); ohm != nil {
+				if vErr := ohm.VerifyMemory(ctx, memSnapID); vErr != nil {
+					m.log.Warn("off-host memory image verification failed after record advance; disk snapshot remains durable", "id", id, "image", memSnapID, "error", vErr)
+				}
+			}
+		}
 	}
 
 	now := m.now()
@@ -223,6 +253,7 @@ func (m *Manager) publishHeld(ctx context.Context, id string) error {
 		live.remoteGen = generation + 1
 		live.remoteHeld = false
 		live.remoteKey = key
+		live.remoteMemory = cloneRemoteMemoryMeta(remoteMem)
 		if kid := kidFromWrapped(key); kid != "" {
 			live.remoteKID = kid
 			live.remoteLegacy = false
@@ -237,7 +268,7 @@ func (m *Manager) publishHeld(ctx context.Context, id string) error {
 				m.reconcileAccessFromRecordLocked(live, record, true)
 			}
 		}
-		setRemoteLocked(live, RemoteState{State: RemoteDurable, Snapshot: uploaded.ID, Local: local, StoredBytes: uploaded.StoredBytes,
+		setRemoteLocked(live, RemoteState{State: RemoteDurable, Snapshot: uploaded.ID, MemorySnapshot: memSnapID, Local: local, StoredBytes: uploaded.StoredBytes,
 			UploadMs: uploaded.Took.Milliseconds(), Incremental: uploaded.Incremental, DurableAt: &now})
 		// The next upload builds on this one; the one before is done.
 		if live.base != "" && live.base != live.snapshot {
@@ -335,7 +366,7 @@ func (m *Manager) publishAccessSince(ctx context.Context, id string, local bool)
 //     where the record is;
 //   - anything else stands, and reason says what it was. Only a record
 //     another daemon wrote is a takeover.
-func (m *Manager) advanceStopped(ctx context.Context, id string, generation uint64, snapshot string, payload []byte, key, tenant string) (uint64, string, string, *RemoteRecord, error) {
+func (m *Manager) advanceStopped(ctx context.Context, id string, generation uint64, snapshot, memorySnapshot string, payload []byte, key, tenant string) (uint64, string, string, *RemoteRecord, error) {
 	var err error
 	for try := 0; ; try++ {
 		if generation == 0 {
@@ -355,7 +386,7 @@ func (m *Manager) advanceStopped(ctx context.Context, id string, generation uint
 			}
 		}
 		var written string
-		written, err = m.OffHost.Advance(ctx, RemoteRecord{Run: id, Generation: generation + 1, State: RecordStopped, Snapshot: snapshot, Payload: payload, Key: key, Tenant: tenant})
+		written, err = m.OffHost.Advance(ctx, RemoteRecord{Run: id, Generation: generation + 1, State: RecordStopped, Snapshot: snapshot, MemorySnapshot: memorySnapshot, Payload: payload, Key: key, Tenant: tenant})
 		if err == nil {
 			return generation, written, "", nil, nil
 		}
@@ -396,6 +427,19 @@ func (m *Manager) advanceStopped(ctx context.Context, id string, generation uint
 			return generation, key, fmt.Sprintf("daemon %s wrote generation %d (%s)", latest.Owner, latest.Generation, latest.State), nil, err
 		}
 	}
+}
+
+// recordMemoryOf is the memory image a record's sealed payload names,
+// when it names a usable one.
+func recordMemoryOf(payload []byte) *RemoteMemoryMeta {
+	if len(payload) == 0 {
+		return nil
+	}
+	var stored stateRun
+	if err := json.Unmarshal(payload, &stored); err != nil || stored.RemoteMemory == nil || !validRemoteMemoryMeta(*stored.RemoteMemory) {
+		return nil
+	}
+	return cloneRemoteMemoryMeta(stored.RemoteMemory)
 }
 
 // publishPending retries every stopped run that is not durable yet.
@@ -743,7 +787,14 @@ func (m *Manager) adopt(ctx context.Context, record RemoteRecord, held bool) (*R
 			adopted.accessEpoch = m.accessFloor()
 		}
 	}
-	state := RemoteState{State: RemoteDurable, Snapshot: record.SnapshotID, Local: m.hasLocal(ctx, record.Snapshot)}
+	if record.MemorySnapshot == "" || adopted.remoteMemory == nil || adopted.remoteMemory.ID != record.MemorySnapshot {
+		adopted.remoteMemory = nil
+	}
+	memSnapID := ""
+	if adopted.remoteMemory != nil {
+		memSnapID = adopted.remoteMemory.ID
+	}
+	state := RemoteState{State: RemoteDurable, Snapshot: record.SnapshotID, MemorySnapshot: memSnapID, Local: m.hasLocal(ctx, record.Snapshot)}
 	if held {
 		state.State = RemotePending
 	} else {
@@ -1389,7 +1440,7 @@ func (m *Manager) replaceHeld(id string, adopted *Run) (ahead bool) {
 		adopted.accessEpoch, adopted.accessPorts, adopted.accessDirty = old.accessEpoch, old.accessPorts, old.accessDirty
 	}
 	released, memory := []string{old.snapshot, old.base}, old.memory
-	m.runs[id] = adopted
+	m.registerRunLocked(adopted)
 	m.mu.Unlock()
 	m.releaseImages(released)
 	// The new view is of another stop: the old one's image is paired
@@ -1562,7 +1613,7 @@ func (m *Manager) adoptUnknown(ctx context.Context, latest RemoteRecord, takeove
 			// can be ahead of it.
 			floorAhead = m.reconcileAccessFromRecordLocked(adopted, recordAccess{Epoch: adopted.accessEpoch, Ports: adopted.accessPorts}, false)
 		}
-		m.runs[latest.Run] = adopted
+		m.registerRunLocked(adopted)
 	}
 	m.mu.Unlock()
 	m.persist()
@@ -1658,9 +1709,13 @@ func (m *Manager) claimHeld(ctx context.Context, current *Run, pin SnapshotPin, 
 	payload := m.remotePayloadLocked(liveBefore)
 	ports := slices.Clone(liveBefore.accessPorts)
 	tenant := liveBefore.tenant
+	memSnapID := ""
+	if liveBefore.remoteMemory != nil {
+		memSnapID = liveBefore.remoteMemory.ID
+	}
 	m.mu.Unlock()
 	key, err := m.OffHost.Advance(ctx, RemoteRecord{Run: current.ID, Generation: current.remoteGen + 1, State: RecordRunning,
-		Snapshot: current.snapshot, Payload: payload, Key: current.remoteKey, Tenant: tenant})
+		Snapshot: current.snapshot, MemorySnapshot: memSnapID, Payload: payload, Key: current.remoteKey, Tenant: tenant})
 	if err != nil {
 		m.mu.Lock()
 		if live, ok := m.runs[current.ID]; ok {
@@ -1718,6 +1773,10 @@ func (m *Manager) unclaimHeld(ctx context.Context, id string) {
 		name = live.Remote.Snapshot
 	}
 	snapshot, key, generation, tenant := live.snapshot, live.remoteKey, live.remoteGen, live.tenant
+	memSnapID := ""
+	if live.remoteMemory != nil {
+		memSnapID = live.remoteMemory.ID
+	}
 	live.remotePinKID, live.remotePinSHA256 = "", ""
 	payload := m.remotePayloadLocked(live)
 	ports := slices.Clone(live.accessPorts)
@@ -1742,7 +1801,7 @@ func (m *Manager) unclaimHeld(ctx context.Context, id string) {
 	// just ran out.
 	attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	key, err := m.OffHost.Advance(attempt, RemoteRecord{Run: id, Generation: generation + 1, State: RecordStopped, Snapshot: snapshot, Payload: payload, Key: key, Tenant: tenant})
+	key, err := m.OffHost.Advance(attempt, RemoteRecord{Run: id, Generation: generation + 1, State: RecordStopped, Snapshot: snapshot, MemorySnapshot: memSnapID, Payload: payload, Key: key, Tenant: tenant})
 	if err != nil {
 		m.persist()
 		m.log.Error("a run claimed for a resume that failed was not given back in remote storage; retrying", "id", id, "error", err)
@@ -1751,7 +1810,7 @@ func (m *Manager) unclaimHeld(ctx context.Context, id string) {
 	// "Durable" was true before the claim. The resume that just failed
 	// may have failed on exactly that no longer being so (a chunk gone):
 	// it is asked before it is said again.
-	state := RemoteState{State: RemoteDurable, Snapshot: name, Local: local}
+	state := RemoteState{State: RemoteDurable, Snapshot: name, Local: local, MemorySnapshot: memSnapID}
 	verifyErr := m.OffHost.Verify(attempt, snapshot)
 	switch {
 	case verifyErr != nil && !errors.Is(verifyErr, ErrRemoteIncomplete):
@@ -2456,7 +2515,7 @@ func (m *Manager) publishSnapshot(ctx context.Context, current *Run, ref string)
 		return answer
 	}
 	delete(m.snapshotNotes, ref)
-	m.keepSnapshotKeyLocked(current.ID, uploaded.Key)
+	m.keepSnapshotKeyLocked(current.ID, current.remoteKey, uploaded.Key)
 	m.mu.Unlock()
 	m.persist()
 	m.log.Info("snapshot is durable off the host", "id", current.ID, "image", ref, "storedBytes", uploaded.StoredBytes, "incremental", uploaded.Incremental, "took", uploaded.Took.String())
@@ -2469,11 +2528,12 @@ func (m *Manager) publishSnapshot(ctx context.Context, current *Run, ref string)
 // keepSnapshotKeyLocked stores a run's wrapped data key on the run when
 // it is new or has changed — a rotation re-wraps on write, and the run's
 // next upload should carry the new spelling, not the retired one.
-func (m *Manager) keepSnapshotKeyLocked(id, key string) {
+// An upload can finish after the run has switched to a different key.
+func (m *Manager) keepSnapshotKeyLocked(id, previous, key string) {
 	if key == "" {
 		return
 	}
-	if live, ok := m.runs[id]; ok && live.remoteKey != key {
+	if live, ok := m.runs[id]; ok && live.remoteKey == previous && live.remoteKey != key {
 		live.remoteKey = key
 	}
 }

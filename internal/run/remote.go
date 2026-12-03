@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"io"
 	"time"
 )
 
@@ -46,6 +47,7 @@ const (
 const (
 	PurposeStop     = "stop"
 	PurposeSnapshot = "snapshot"
+	PurposeMemory   = "memory"
 )
 
 // RemoteState is the off-host side of a run (stopped runs, superseded runs,
@@ -58,6 +60,9 @@ type RemoteState struct {
 	// Snapshot is the name the stop's snapshot has in remote storage,
 	// the same on every daemon.
 	Snapshot string `json:"snapshot,omitempty"`
+	// MemorySnapshot is the ID of the off-host memory image paired with
+	// Snapshot, when one was uploaded (R1, additive).
+	MemorySnapshot string `json:"memorySnapshot,omitempty"`
 	// Local is whether this host has a copy of the snapshot. A resume
 	// without one restores it from remote storage first.
 	Local bool `json:"local"`
@@ -154,6 +159,9 @@ type RemoteRecord struct {
 	// and SnapshotID its name in remote storage (set on a record read).
 	Snapshot   string
 	SnapshotID string
+	// MemorySnapshot is the ID of the off-host memory image paired with
+	// Snapshot ("" when none).
+	MemorySnapshot string
 	// Payload is the run as the registry file holds a stopped run.
 	Payload []byte
 	// Key is the run's wrapped data key ("" to have one minted).
@@ -365,4 +373,49 @@ type RemoteSnapshot struct {
 	// Tenant is the tenant of the run the snapshot was taken of (key
 	// custody); absent on a snapshot uploaded without it.
 	Tenant string `json:"tenant,omitempty"`
+}
+
+// UploadMemoryRequest uploads a sealed VM memory image stream paired with a
+// run's disk snapshot (R1).
+type UploadMemoryRequest struct {
+	// ID is the memory snapshot ID (lower-case ULID; never a base- ID).
+	ID       string
+	Run      string
+	DiskRef  string
+	DiskID   string
+	DiskGUID string
+	Key      string
+	Tenant   string
+}
+
+// UploadMemoryResult describes a completed off-host memory image upload.
+type UploadMemoryResult struct {
+	ID           string
+	Key          string
+	StoredBytes  int64
+	StreamBytes  int64
+	KID          string
+	StreamSHA256 string
+	Took         time.Duration
+}
+
+// DownloadMemoryRequest fetches and authenticates an off-host memory image
+// paired with a run's disk snapshot (R1).
+type DownloadMemoryRequest struct {
+	ID                 string
+	Run                string
+	DiskRef            string
+	DiskID             string
+	Tenant             string
+	ExpectKID          string
+	ExpectStreamSHA256 string
+}
+
+// OffHostMemory is an optional extension of OffHost implemented by
+// *offhost.Service for uploading, verifying, and downloading PurposeMemory
+// snapshot streams (R1).
+type OffHostMemory interface {
+	UploadMemory(ctx context.Context, req UploadMemoryRequest, stream io.Reader) (UploadMemoryResult, error)
+	DownloadMemory(ctx context.Context, req DownloadMemoryRequest, dst io.Writer) error
+	VerifyMemory(ctx context.Context, id string) error
 }

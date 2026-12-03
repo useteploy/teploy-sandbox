@@ -152,7 +152,7 @@ func (m *Manager) retrySnapshotNote(ctx context.Context, note snapshotNote) {
 	if current, ok := m.snapshotNotes[note.Ref]; ok && current.State == noteUploading {
 		delete(m.snapshotNotes, note.Ref)
 	}
-	m.keepSnapshotKeyLocked(note.Run, uploaded.Key)
+	m.keepSnapshotKeyLocked(note.Run, note.Key, uploaded.Key)
 	m.mu.Unlock()
 	m.persist()
 }

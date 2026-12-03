@@ -791,6 +791,7 @@ func (s *Service) RekeyBulk(ctx context.Context, req run.RekeyBulkRequest) (run.
 		RecordsRewritten: stats.RecordsRewritten,
 		LegacyRemaining:  stats.LegacyRemaining,
 		OldKeysRemaining: stats.OldKeysRemaining,
+		Unusable:         stats.Unusable,
 		Reasons:          stats.Reasons,
 		Results:          make([]run.RekeySnapshotResult, len(stats.Results)),
 	}
@@ -842,5 +843,10 @@ func toRunRekeyResult(r RekeySnapshotResult) run.RekeySnapshotResult {
 		RecordGeneration: r.RecordGeneration,
 		OldKeysRemaining: r.OldKeysRemaining,
 		Reason:           r.Reason,
+		Pair:             r.Pair,
+		PairRemaining:    r.PairRemaining,
+		Left:             r.Left,
+		LeftRemaining:    r.LeftRemaining,
+		RecordRemaining:  r.RecordRemaining,
 	}
 }

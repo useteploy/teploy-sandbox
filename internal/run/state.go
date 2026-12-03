@@ -123,6 +123,10 @@ type stateRun struct {
 	// Additive, and never in a remote record; one that is not an image
 	// this daemon could have made is dropped from the record on load.
 	Memory *MemoryImage `json:"memory,omitempty"`
+	// RemoteMemory describes the off-host memory image paired with Snapshot
+	// (R1). Unlike Memory, it carries no host-local key and travels inside
+	// the run's sealed remote record payload. Additive.
+	RemoteMemory *RemoteMemoryMeta `json:"remoteMemory,omitempty"`
 }
 
 // LoadState points the manager at its durable registry in dir and loads
@@ -179,7 +183,7 @@ func (m *Manager) LoadState(ctx context.Context, dir string) (int, error) {
 			// Stopped before access was on: it starts now.
 			run.accessEpoch = m.accessFloor()
 		}
-		m.runs[run.ID] = run
+		m.registerRunLocked(run)
 	}
 	for id, generation := range tombstones {
 		m.tombstones[id] = generation
@@ -375,6 +379,10 @@ func (rec stateRun) stoppedRun(owns func(ref string) bool) (*Run, error) {
 	if memory != nil && !validMemoryImage(*memory) {
 		memory = nil
 	}
+	remoteMemory := rec.RemoteMemory
+	if remoteMemory != nil && !validRemoteMemoryMeta(*remoteMemory) {
+		remoteMemory = nil
+	}
 	if rec.Tenant != "" && !ValidTenant(rec.Tenant) {
 		return nil, fmt.Errorf("invalid tenant %q", rec.Tenant)
 	}
@@ -422,6 +430,7 @@ func (rec stateRun) stoppedRun(owns func(ref string) bool) (*Run, error) {
 		accessDirty:        rec.AccessDirty,
 		accessBytes:        bytesMoved,
 		memory:             memory,
+		remoteMemory:       cloneRemoteMemoryMeta(remoteMemory),
 
 		firstRecordTried: rec.FirstRecordTried,
 	}, nil
@@ -481,6 +490,7 @@ func stoppedStateRun(run *Run) stateRun {
 		AccessDirty:      run.accessDirty,
 		AccessBytes:      moved,
 		Memory:           run.memory,
+		RemoteMemory:     cloneRemoteMemoryMeta(run.remoteMemory),
 
 		FirstRecordTried: run.firstRecordTried,
 	}

@@ -590,7 +590,7 @@ func (s *Store) rotateRecordV2(ctx context.Context, record *Record) error {
 	}
 	public := RecordPublicV2{
 		Version: EnvelopeVersionV2, Tenant: next.Tenant, Run: next.Run, Generation: next.Generation,
-		State: next.State, Owner: next.Owner, WrittenAt: next.WrittenAt, Snapshot: next.Snapshot, Write: next.Write,
+		State: next.State, Owner: next.Owner, WrittenAt: next.WrittenAt, Snapshot: next.Snapshot, MemorySnapshot: next.MemorySnapshot, Write: next.Write,
 	}
 	var (
 		hold        *HoldKey
@@ -617,6 +617,7 @@ func (s *Store) rotateRecordV2(ctx context.Context, record *Record) error {
 	} else {
 		// A destroyed record names neither a snapshot nor a key.
 		public.Snapshot = ""
+		public.MemorySnapshot = ""
 	}
 	publicBytes, err := json.Marshal(public)
 	if err != nil {

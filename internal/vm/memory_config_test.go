@@ -411,6 +411,37 @@ func TestASavedConfigurationForAnotherVMThanTheRunsRefusesTheImage(t *testing.T)
 	}
 }
 
+// An image imported from another host was saved under that host's
+// daemon identity. Its configuration is accepted as what it is, a
+// daemon's runtime directory of the same base, and nothing saved under
+// it is passed on: the restoring VM gets its own paths.
+func TestASavedConfigurationOfAnotherDaemonUnderTheSameBaseRestores(t *testing.T) {
+	under := func(daemon string) []byte {
+		document := savedDocument()
+		set("vsock.socket", daemon+"/"+savedVM+"/"+vsockSocketName)(document)
+		set("landlock_rules", []any{map[string]any{"path": daemon + "/" + savedVM + "/" + outboxName, "access": "rw"}})(document)
+		return encoded(t, document)
+	}
+	want := savedWant()
+	rewritten, err := rewriteMemoryConfig(under("/run/sbx/0123456789abcdef"), want)
+	if err != nil {
+		t.Fatalf("a configuration saved under another daemon's runtime directory was refused: %v", err)
+	}
+	got := decodeConfig(t, rewritten)
+	if got.Vsock == nil || got.Vsock.Socket != want.vsockSocket || len(got.LandlockRules) != 1 || got.LandlockRules[0].Path != want.outbox {
+		t.Errorf("the restoring VM was given a saved path: vsock %+v, landlock %+v", got.Vsock, got.LandlockRules)
+	}
+	for name, daemon := range map[string]string{
+		"a runtime base of its own":           "/run/elsewhere/0123456789abcdef",
+		"a directory not named as a daemon's": "/run/sbx/somewhere",
+		"the runtime base itself":             "/run/sbx",
+	} {
+		if _, err := rewriteMemoryConfig(under(daemon), savedWant()); err == nil {
+			t.Errorf("saved under %s: the image was accepted", name)
+		}
+	}
+}
+
 // The file is bounded and whole before any of it is read.
 func TestASavedConfigurationThatIsNoFileAtAllRefusesTheImage(t *testing.T) {
 	for name, raw := range map[string][]byte{

@@ -1648,6 +1648,9 @@ func (s *Service) record(record *Record, key Key) run.RemoteRecord {
 		out.Snapshot = s.snaps.Ref(record.Snapshot)
 		out.SnapshotID = record.Snapshot
 	}
+	if validID(record.MemorySnapshot) && !IsBaseID(record.MemorySnapshot) {
+		out.MemorySnapshot = record.MemorySnapshot
+	}
 	return out
 }
 
@@ -1724,11 +1727,16 @@ func (s *Service) Advance(ctx context.Context, record run.RemoteRecord) (string,
 	if key, err = s.store.Keys().Rewrap(key); err != nil {
 		return "", err
 	}
-	stored := Record{Run: record.Run, Generation: record.Generation, State: record.State, Payload: record.Payload}
+	stored := Record{Run: record.Run, Generation: record.Generation, State: record.State, Payload: record.Payload, MemorySnapshot: record.MemorySnapshot}
 	if record.Snapshot != "" {
 		if stored.Snapshot, err = s.id(record.Snapshot); err != nil {
 			return "", err
 		}
+	}
+	if record.State == RecordDestroyed {
+		stored.MemorySnapshot = ""
+	} else if stored.MemorySnapshot != "" && (!validID(stored.MemorySnapshot) || IsBaseID(stored.MemorySnapshot)) {
+		return "", fmt.Errorf("%w: %q is not a valid memory snapshot ID", run.ErrBadRequest, stored.MemorySnapshot)
 	}
 	err = s.store.Advance(ctx, stored, key, s.config.Daemon, s.config.Unfenced)
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrUnfenced) {
@@ -1764,11 +1772,16 @@ func (s *Service) advanceCustody(ctx context.Context, record run.RemoteRecord) (
 			return "", fmt.Errorf("%w: %q is not a run ID", run.ErrBadRequest, record.Run)
 		}
 	}
-	stored := Record{Run: record.Run, Generation: record.Generation, State: record.State, Payload: record.Payload, Tenant: tenant}
+	stored := Record{Run: record.Run, Generation: record.Generation, State: record.State, Payload: record.Payload, Tenant: tenant, MemorySnapshot: record.MemorySnapshot}
 	if record.Snapshot != "" {
 		if stored.Snapshot, err = s.id(record.Snapshot); err != nil {
 			return "", err
 		}
+	}
+	if record.State == RecordDestroyed {
+		stored.MemorySnapshot = ""
+	} else if stored.MemorySnapshot != "" && (!validID(stored.MemorySnapshot) || IsBaseID(stored.MemorySnapshot)) {
+		return "", fmt.Errorf("%w: %q is not a valid memory snapshot ID", run.ErrBadRequest, stored.MemorySnapshot)
 	}
 	var hold *HoldKey
 	if record.State != RecordDestroyed {

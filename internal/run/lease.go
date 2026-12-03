@@ -177,6 +177,7 @@ func (m *Manager) ReleaseLease(runID, owner string, generation uint64) error {
 type ExecSession struct {
 	manager     *Manager
 	runID       string
+	instance    uint64
 	containerID string
 	recoverable bool
 	used        atomic.Bool
@@ -233,8 +234,9 @@ func (m *Manager) beginExec(runID string, cred LeaseCredential, recoverable bool
 		current.recoverableExecs++
 	}
 	containerID := current.ContainerID
+	instance := current.instance
 	m.mu.Unlock()
-	return &ExecSession{manager: m, runID: runID, containerID: containerID, recoverable: recoverable}, nil
+	return &ExecSession{manager: m, runID: runID, instance: instance, containerID: containerID, recoverable: recoverable}, nil
 }
 
 // Exec runs the admitted command and releases the in-flight reservation
@@ -243,7 +245,7 @@ func (s *ExecSession) Exec(ctx context.Context, cmd, cwd string, env map[string]
 	if !s.used.CompareAndSwap(false, true) {
 		return -1, false, ErrBusy
 	}
-	defer s.manager.finishExec(s.runID, s.recoverable)
+	defer s.manager.finishExec(s.runID, s.instance, s.recoverable)
 	code, timedOut, err := s.manager.runtime.Exec(ctx, s.containerID, cmd, cwd, env, timeout, stdout, stderr)
 	return code, timedOut, err
 }
@@ -251,15 +253,15 @@ func (s *ExecSession) Exec(ctx context.Context, cmd, cwd string, env map[string]
 // Abandon releases the reservation without running.
 func (s *ExecSession) Abandon() {
 	if s.used.CompareAndSwap(false, true) {
-		s.manager.finishExec(s.runID, s.recoverable)
+		s.manager.finishExec(s.runID, s.instance, s.recoverable)
 	}
 }
 
 // finishExec releases an in-flight slot. A run destroyed mid-exec took
 // its counter with it — there is nothing to release.
-func (m *Manager) finishExec(runID string, recoverable bool) {
+func (m *Manager) finishExec(runID string, instance uint64, recoverable bool) {
 	m.mu.Lock()
-	if current, ok := m.runs[runID]; ok {
+	if current, ok := m.runs[runID]; ok && current.instance == instance {
 		if current.execs > 0 {
 			current.execs--
 		}
@@ -295,9 +297,10 @@ func (m *Manager) WriteFile(ctx context.Context, runID string, cred LeaseCredent
 	}
 	current.execs++
 	containerID := current.ContainerID
+	instance := current.instance
 	m.mu.Unlock()
 	err := m.runtime.WriteFile(ctx, containerID, path, data)
-	m.finishExec(runID, false)
+	m.finishExec(runID, instance, false)
 	return err
 }
 

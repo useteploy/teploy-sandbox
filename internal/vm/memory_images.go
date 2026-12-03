@@ -597,6 +597,117 @@ func (s *memoryImages) abandon(ctx context.Context, img *image) {
 	_ = s.settle(ctx, img)
 }
 
+// beginImport creates a fresh encrypted ZFS dataset for an off-host memory
+// image being imported onto this host (R1). Unlike begin, it is owned by
+// sealedUID (root) from the start and is never bound into a VM outbox.
+func (s *memoryImages) beginImport(ctx context.Context, memoryMB int) (*image, error) {
+	return s.beginImage(ctx, "", memoryMB, s.sealedUID, false, "", "")
+}
+
+// sealImport seals a freshly imported image as a stop seals the one it
+// made: its files and its directory are the sealed owner's, and the
+// dataset is read-only. The directory is readable by others, as a
+// sealed image's always is: the VM restored from it runs as another
+// user, and reads the image through its jail's read-only bind. The
+// daemon wrote every file here itself, under a directory that was the
+// sealed owner's alone from its creation, so a path names what it
+// seems to (seal goes through a descriptor because a VM wrote its
+// files).
+func (s *memoryImages) sealImport(ctx context.Context, img *image) error {
+	for _, name := range imageFiles {
+		if err := s.chown(filepath.Join(img.dir, name), s.sealedUID, s.sealedUID); err != nil {
+			return fmt.Errorf("chown %s: %w", name, err)
+		}
+	}
+	// Refused is not an error here, as it is not in seal: verifyImage
+	// refuses the image for an owner it does not expect.
+	_ = s.chown(img.dir, s.sealedUID, s.sealedUID)
+	if err := os.Chmod(img.dir, 0o755); err != nil {
+		return fmt.Errorf("open the image's directory to the VM restored from it: %w", err)
+	}
+	if err := s.zfs.SetProperty(ctx, img.dataset, propReadonly, "on"); err != nil {
+		return fmt.Errorf("set readonly on %s: %w", img.dataset, err)
+	}
+	if err := verifyImage(img.dir, img.memoryMB, s.sealedUID); err != nil {
+		return err
+	}
+	img.sealed = true
+	return nil
+}
+
+// openForExport opens a sealed local image for read-only streaming to off-host
+// storage (R1). It increments img.opening so settle/closeOwed cannot unmount or
+// destroy the dataset while the upload reads it. The returned done function
+// must always be called once streaming ends.
+func (s *memoryImages) openForExport(ctx context.Context, runID string, rec *run.MemoryImage) (*image, func(), error) {
+	s.mu.Lock()
+	if !imageID(rec.ID) {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%q is not the name of a memory image", rec.ID)
+	}
+	img, known := s.known[rec.ID]
+	if known && img.fork {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("the image %s is a fork's, not exportable", rec.ID)
+	}
+	if !known {
+		img = &image{id: rec.ID, dataset: s.root + "/" + rec.ID, dir: filepath.Join(s.mountDir, rec.ID), sealed: true}
+		s.known[rec.ID] = img
+	}
+	if img.settling {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("the image %s is being destroyed", rec.ID)
+	}
+	for img.closing != nil {
+		wait := img.closing
+		s.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, nil, fmt.Errorf("wait for the close of the image %s: %w", rec.ID, ctx.Err())
+		}
+		s.mu.Lock()
+		if img.settling {
+			s.mu.Unlock()
+			return nil, nil, fmt.Errorf("the image %s is being destroyed", rec.ID)
+		}
+	}
+	img.opening++
+	s.mu.Unlock()
+
+	if err := s.ready(ctx, img, runID, rec); err != nil {
+		s.mu.Lock()
+		img.opening = max(img.opening-1, 0)
+		if !known && !img.wanted() && !img.unclosed {
+			delete(s.known, rec.ID)
+		}
+		s.mu.Unlock()
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	s.closeDone(img)
+	img.forgetKey()
+	img.sealed = true
+	s.mu.Unlock()
+
+	done := func() {
+		s.mu.Lock()
+		img.opening = max(img.opening-1, 0)
+		shouldSettle := !img.wanted() && !img.settling
+		shouldClose := img.held && len(img.mappers) == 0 && img.opening == 0 && !img.settling
+		s.mu.Unlock()
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), closeBudget)
+		defer cancel()
+		if shouldSettle {
+			_ = s.settle(closeCtx, img)
+		} else if shouldClose {
+			s.shut(closeCtx, img)
+		}
+	}
+	return img, done, nil
+}
+
 // release is ReleaseMemory: the run's record no longer names the image.
 func (s *memoryImages) release(ctx context.Context, id string) error {
 	if !imageID(id) {

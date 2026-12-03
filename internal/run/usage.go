@@ -193,18 +193,20 @@ func (m *Manager) sampleAll(ctx context.Context, withDisk bool) {
 		}
 		slots <- struct{}{}
 		wg.Add(1)
-		go func(id, containerID string, gen uint64) {
+		go func(id, containerID string, instance, gen uint64) {
 			defer func() { <-slots; wg.Done() }()
-			m.sampleRun(ctx, id, containerID, gen, withDisk, usageSampleTimeout)
-		}(current.ID, current.ContainerID, current.usageGen)
+			m.sampleRun(ctx, id, containerID, instance, gen, withDisk, usageSampleTimeout)
+		}(current.ID, current.ContainerID, current.instance, current.usageGen)
 	}
 	wg.Wait()
 }
 
 // sampleRun samples one container and records it on the run, if the run
-// still has that container: the same ID and the same generation (gen,
-// read with the ID), since a VM keeps its name across stop and resume.
-func (m *Manager) sampleRun(ctx context.Context, id, containerID string, gen uint64, withDisk bool, timeout time.Duration) {
+// still has that container: the same ID, the same Run (instance) and the
+// same generation (gen), read with the ID. A VM keeps its name across stop
+// and resume, and a Run built from a record starts again at generation
+// zero.
+func (m *Manager) sampleRun(ctx context.Context, id, containerID string, instance, gen uint64, withDisk bool, timeout time.Duration) {
 	sampler, ok := m.usageSampler()
 	if !ok {
 		return
@@ -219,7 +221,7 @@ func (m *Manager) sampleRun(ctx context.Context, id, containerID string, gen uin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current, ok := m.runs[id]
-	if !ok || current.ContainerID != containerID || current.usageGen != gen {
+	if !ok || current.ContainerID != containerID || current.instance != instance || current.usageGen != gen {
 		return
 	}
 	if current.usageLiveFor != containerID {

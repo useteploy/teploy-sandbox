@@ -274,6 +274,16 @@ type RekeySnapshotResult struct {
 	RecordGeneration uint64 `json:"recordGeneration,omitempty"`
 	OldKeysRemaining int    `json:"oldKeysRemaining"`
 	Reason           string `json:"reason,omitempty"`
+	// Pair is the other object of the stop the snapshot is half of, when
+	// the pass had to do with it, and PairRemaining what it left under the
+	// old key; Left is an object the pass left because it cannot be used,
+	// and LeftRemaining what it leaves under the old key.
+	Pair          string `json:"pair,omitempty"`
+	PairRemaining int    `json:"pairRemaining,omitempty"`
+	Left          string `json:"left,omitempty"`
+	LeftRemaining int    `json:"leftRemaining,omitempty"`
+	// RecordRemaining is what the stop's record left under the old key.
+	RecordRemaining int `json:"recordRemaining,omitempty"`
 }
 
 // RekeyBulkRequest is the POST /v1/remote/rekey body.
@@ -325,15 +335,19 @@ func (r RekeyBulkRequest) LogValue() slog.Value {
 
 // RekeyBulkStats is the POST /v1/remote/rekey answer.
 type RekeyBulkStats struct {
-	Rekeyed          int                   `json:"rekeyed"`
-	Already          int                   `json:"already"`
-	Pending          int                   `json:"pending"`
-	Conflicted       int                   `json:"conflicted"`
-	RecordsRewritten int                   `json:"recordsRewritten"`
-	LegacyRemaining  int                   `json:"legacyRemaining"`
-	OldKeysRemaining int                   `json:"oldKeysRemaining"`
-	Reasons          []string              `json:"reasons"`
-	Results          []RekeySnapshotResult `json:"results"`
+	Rekeyed          int `json:"rekeyed"`
+	Already          int `json:"already"`
+	Pending          int `json:"pending"`
+	Conflicted       int `json:"conflicted"`
+	RecordsRewritten int `json:"recordsRewritten"`
+	LegacyRemaining  int `json:"legacyRemaining"`
+	OldKeysRemaining int `json:"oldKeysRemaining"`
+	// Unusable is how many objects of the pass cannot be used: each is
+	// left where it is, and counted once under OldKeysRemaining while its
+	// manifest stands.
+	Unusable int                   `json:"unusable"`
+	Reasons  []string              `json:"reasons"`
+	Results  []RekeySnapshotResult `json:"results"`
 }
 
 // RotateRequest is the optional POST /v1/remote/rotate body. Empty or
@@ -848,7 +862,7 @@ func (m *Manager) rotateRunningRunKey(ctx context.Context, id string, current Ru
 		return nil, err
 	}
 	m.mu.Lock()
-	if live, ok := m.runs[id]; ok && (live.checkpointUploading || live.checkpointAdvancing) {
+	if live, ok := m.runs[id]; ok && (m.uploadingLocked(id) || live.checkpointAdvancing) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: a periodic checkpoint upload for run %s is in flight; retry shortly", ErrBusy, id)
 	}
@@ -921,14 +935,17 @@ func (m *Manager) rotateRunningRunKey(ctx context.Context, id string, current Ru
 				m.mu.Unlock()
 			}
 		}
+		// The memory image the record names stays named (R1): dropped here,
+		// collection would take the checkpoint's image for unreferenced.
 		writtenKey, err := m.OffHost.Advance(ctx, RemoteRecord{
-			Run:        id,
-			Generation: latest.Generation + 1,
-			State:      latest.State,
-			Snapshot:   latest.Snapshot,
-			Payload:    payload,
-			Key:        newWrapped,
-			Tenant:     tenant,
+			Run:            id,
+			Generation:     latest.Generation + 1,
+			State:          latest.State,
+			Snapshot:       latest.Snapshot,
+			MemorySnapshot: latest.MemorySnapshot,
+			Payload:        payload,
+			Key:            newWrapped,
+			Tenant:         tenant,
 		})
 		if err != nil {
 			_ = custody.DropStagedHoldKey(id, newKID)

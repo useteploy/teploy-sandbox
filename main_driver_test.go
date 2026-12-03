@@ -105,3 +105,30 @@ func TestServeCheckpointIntervalFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestServeMemoryCheckpointMinFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "zero_or_negative",
+			args: []string{"--driver", "vm", "--vm-memory-checkpoint-min", "0s"},
+			want: "vm-memory-checkpoint-min",
+		},
+		{
+			name: "docker_driver",
+			args: []string{"--driver", "docker", "--vm-memory-checkpoint-min", "5m"},
+			want: "vm-memory-checkpoint-min",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := serve(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("serve(%v) = %v, want error containing %q", tc.args, err, tc.want)
+			}
+		})
+	}
+}

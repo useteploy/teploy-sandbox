@@ -382,3 +382,39 @@ func TestAStaleSampleDoesNotLandOnTheNextContainer(t *testing.T) {
 		t.Fatalf("a stale sample landed on the resumed container: %s", raw)
 	}
 }
+
+// The generation alone did not tell two VMs of a run apart: a Run built
+// from a record, for a run that left this host and came back, starts again
+// at generation zero, and a sample of the VM there was before passed for a
+// sample of the one running now. The Run's instance does.
+func TestAStaleSampleDoesNotLandOnARunBuiltFromARecord(t *testing.T) {
+	ctx := context.Background()
+	rt := &samplingRT{fakeRT: &fakeRT{}}
+	m := NewManager(rt, testLogger())
+	m.UsageInterval = time.Minute
+	created, _ := m.Create(ctx, CreateRequest{Image: "x"})
+	rt.onSample = func() {
+		// While this round's sample is under way: stop (its own sample sees
+		// 2 s), the run leaves this host and comes back as another Run, and
+		// the stale sample then reports 99 s.
+		rt.set(2_000_000, 10, 10, 1)
+		if _, err := m.Stop(ctx, created.ID); err != nil {
+			t.Error(err)
+		}
+		m.mu.Lock()
+		rebuilt := *m.runs[created.ID]
+		rebuilt.usageGen = 0
+		m.registerRunLocked(&rebuilt)
+		m.mu.Unlock()
+		if _, err := m.Resume(ctx, created.ID, 0); err != nil {
+			t.Error(err)
+		}
+		rt.set(99_000_000, 990, 990, 1)
+	}
+	m.SampleUsage(ctx)
+	got, _ := m.Get(created.ID)
+	if got.Usage.CPUSeconds == nil || *got.Usage.CPUSeconds != 2 || *got.Usage.RxBytes != 10 {
+		raw, _ := json.Marshal(got.Usage)
+		t.Fatalf("a stale sample landed on the Run built from the record: %s", raw)
+	}
+}

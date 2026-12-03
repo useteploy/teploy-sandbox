@@ -82,6 +82,9 @@ type ManifestPublicV2 struct {
 	// Parent is the snapshot the stream is incremental against; "" is a
 	// full stream.
 	Parent string `json:"parent,omitempty"`
+	// DiskSnapshot is the disk snapshot ID a PurposeMemory manifest is paired
+	// with ("" for disk snapshots).
+	DiskSnapshot string `json:"diskSnapshot,omitempty"`
 	// GUID and ParentGUID are the ZFS identities of the snapshot and of
 	// the one its stream builds on.
 	GUID       string `json:"guid"`
@@ -122,6 +125,8 @@ type RecordPublicV2 struct {
 	WrittenAt time.Time `json:"writtenAt"`
 	// Snapshot is the ID of the snapshot the state refers to.
 	Snapshot string `json:"snapshot,omitempty"`
+	// MemorySnapshot is the ID of the memory image paired with Snapshot, when any.
+	MemorySnapshot string `json:"memorySnapshot,omitempty"`
 	// Write tells one write of a generation from another.
 	Write string `json:"write"`
 }
@@ -498,6 +503,22 @@ func (m *ManifestPublicV2) check(id string) error {
 		if !ValidKID(m.KID) {
 			return fail("does not name the hold key it is under")
 		}
+		if m.DiskSnapshot != "" {
+			return fail("names a paired diskSnapshot on a non-memory manifest")
+		}
+	case PurposeMemory:
+		if !validAADSegment(m.Run) {
+			return fail("does not say which run it is the memory image of")
+		}
+		if !ValidKID(m.KID) {
+			return fail("does not name the hold key it is under")
+		}
+		if m.Parent != "" || m.Depth != 0 {
+			return fail("is a memory image with an incremental parent")
+		}
+		if !validID(m.DiskSnapshot) || IsBaseID(m.DiskSnapshot) {
+			return fail("does not name a valid paired disk snapshot")
+		}
 	default:
 		return fail(fmt.Sprintf("has the purpose %s, which this daemon does not know", quoted(m.Purpose)))
 	}
@@ -548,9 +569,15 @@ func (r *RecordPublicV2) check(run string, generation uint64) error {
 		if r.KID != "" {
 			return fail("puts a destroyed record under a hold key")
 		}
+		if r.MemorySnapshot != "" {
+			return fail("puts a memory snapshot on a destroyed record")
+		}
 	case RecordStopped, RecordRunning, RecordForked:
 		if !ValidKID(r.KID) {
 			return fail("does not name the hold key it is under")
+		}
+		if r.MemorySnapshot != "" && (!validID(r.MemorySnapshot) || IsBaseID(r.MemorySnapshot)) {
+			return fail("names an invalid memory snapshot")
 		}
 	default:
 		return fail(fmt.Sprintf("has the state %s, which this daemon does not know", quoted(r.State)))

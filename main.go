@@ -70,7 +70,7 @@ Usage:
                        [--vm-subnet 10.209.0.0/16] [--vm-dns 192.0.2.53,...] [--vm-open-private]
                        [--vm-disk-mbps 256] [--vm-disk-iops 16000] [--vm-net-mbit 200] [--vm-net-connections 4096]
                        [--vm-max-runs 0] [--vm-warm 2x2048=3,...] [--vm-warm-boots 2] [--vm-warm-headroom-mb 1024]
-                       [--vm-memory-snapshots [--vm-image-dataset POOL/teploy-img] [--vm-stop-grace 0s] [--remote-host-secret-file PATH]]
+                       [--vm-memory-snapshots [--vm-image-dataset POOL/teploy-img] [--vm-stop-grace 0s] [--vm-memory-checkpoint-min 10m] [--remote-host-secret-file PATH]]
                        [--checkpoint-interval 0s]
                        [--remote-endpoint https://s3.example.com --remote-bucket NAME --remote-key-file PATH
                         [--remote-kms local|pushed] [--remote-legacy-read]
@@ -160,6 +160,8 @@ func serve(args []string) error {
 		"vm driver with --vm-memory-snapshots: the ZFS dataset the memory images are created under, inside the pool (default <vm-pool>/teploy-img)")
 	vmStopGrace := flags.Duration("vm-stop-grace", envDuration("SBX_VM_STOP_GRACE", 0),
 		"vm driver with --vm-memory-snapshots: keep a stopped run's VM paused in place for up to this duration while host MemAvailable stays above --vm-warm-headroom-mb (0 disables paused grace); evicted LRU under memory or capacity pressure with fallback to its memory image")
+	vmMemoryCheckpointMin := flags.Duration("vm-memory-checkpoint-min", envDuration("SBX_VM_MEMORY_CHECKPOINT_MIN", run.DefaultMemoryCheckpointMin),
+		"vm driver with --vm-memory-snapshots: minimum interval between explicit memory checkpoints (POST /v1/runs/{id}/checkpoint {memory: true}) per run (default 10m)")
 	hostSecretFile := flags.String("remote-host-secret-file", envOr("SBX_REMOTE_HOST_SECRET_FILE", hostsecret.DefaultPath),
 		"a file holding this host's secret (32 random bytes, made 0600 the first time it is needed): what is sealed for this host alone, today the keys of the vm driver's memory images. Keep it outside --state-dir and out of backups; losing it loses nothing durable (every memory image becomes unusable, and the runs resume from their disks)")
 	usageInterval := flags.Duration("usage-interval", envDuration("SBX_USAGE_INTERVAL", 0),
@@ -210,6 +212,18 @@ func serve(args []string) error {
 		if !*vmMemorySnapshots {
 			return errors.New("vm-stop-grace requires --vm-memory-snapshots")
 		}
+	}
+	if *vmMemoryCheckpointMin <= 0 {
+		return errors.New("vm-memory-checkpoint-min must be greater than 0")
+	}
+	vmMemCkptFlagSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "vm-memory-checkpoint-min" {
+			vmMemCkptFlagSet = true
+		}
+	})
+	if (vmMemCkptFlagSet || os.Getenv("SBX_VM_MEMORY_CHECKPOINT_MIN") != "") && *driverName != driverVM {
+		return errors.New("vm-memory-checkpoint-min: memory checkpoints are the vm driver's (--driver vm)")
 	}
 	if *checkpointInterval < 0 {
 		return errors.New("checkpoint-interval must not be negative")
@@ -516,6 +530,7 @@ func serve(args []string) error {
 	}
 	manager.UsageInterval = *usageInterval
 	manager.CheckpointInterval = *checkpointInterval
+	manager.MemoryCheckpointMin = *vmMemoryCheckpointMin
 	if *recoverableMax <= 0 || *recoverableMax > run.MaxTTL {
 		return fmt.Errorf("exec-recoverable-max-timeout: must be more than 0 and at most %s, got %s", run.MaxTTL, *recoverableMax)
 	}

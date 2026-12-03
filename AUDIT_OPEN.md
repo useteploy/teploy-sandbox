@@ -5431,3 +5431,547 @@ no condemned copy.
   (`TestCheckpoint*`) plus a `vmintegration` test
   (`vm_checkpoint_integration_test.go`); **not run live** on bare metal
   or real S3 yet.
+
+## 2026-11-28 — R1: off-host memory images and explicit memory checkpoints
+
+Off by default. Nothing of it exists without `--vm-memory-snapshots`, and
+the upload, the cross-host restore and the off-host half of a memory
+checkpoint also need remote storage. With both off the daemon is
+`main`'s, except for one added route, `POST /v1/runs/{id}/checkpoint`, and
+one new answer, 429. Branch `feat/r1-offhost-memory`.
+
+The branch was taken over uncommitted and never built: its tests did not
+compile (fixture IDs that were not snapshot IDs, helpers that do not
+exist) and its live test was a scaffold that skipped itself. This entry
+is what was done to it, and what the first live run then found.
+
+### What is done
+
+- **The stream.** A sealed image leaves its host as `TPMEM01`: a JSON
+  header, `config.json`, `state.json`, the memory file's logical size,
+  then its data as extents (offset, length, bytes) and a zero sentinel.
+  `SEEK_DATA`/`SEEK_HOLE` skip the file's holes, and a 4 KiB scan the
+  zero pages inside what is allocated. On the way in the file is made
+  the logical size and only the extents are written. The decoder refuses
+  a bad magic, a version it does not know, a header over 64 KiB,
+  `config.json` or `state.json` over their limits, a memory size outside
+  the image's bounds, a zero-length, out-of-order or overlapping extent,
+  an extent past the logical size, and anything after the sentinel.
+- **The object.** A memory image is a snapshot of purpose `memory`. Its
+  public section names the disk snapshot it pairs with (`diskSnapshot`),
+  and a record's public section names the image its stop or checkpoint
+  uploaded (`memorySnapshot`), so collection sees the pairing without a
+  tenant's key. What a resuming host checks before it fetches a byte is
+  in the record's sealed payload: the image's host class, size and CPUs,
+  and the stream hash read from the manifest's sealed section. A record
+  whose public section and sealed payload disagree names no image.
+- **Keys.** Under key custody a `memory` object is sealed under the run's
+  hold key: never under the fleet key alone, never under a `base-` ID.
+  Without key custody it is sealed as every other object of the run is, under
+  a data key that the fleet key wraps (the live run below ran this way).
+  A
+  download checks the run, the tenant, the paired disk snapshot, the
+  expected key ID and the pinned stream hash before the first chunk.
+  Re-keying, rotation and re-wrapping carry both fields through, and a
+  stop's image moves under the same new key as its disk snapshot.
+  Adversarial tests 1, 2, 6 and 14 of the key custody design are extended
+  to `memory` objects. Every daemon sharing a bucket must run a version
+  with the memory images before any of them uploads one: an older one
+  reads neither a `memory` snapshot nor a record's `memorySnapshot`, and
+  refuses both as corrupt.
+- **Collection.** A `memory` object is kept only while the run's newest
+  record names it and its disk snapshot is kept; it is broken when its
+  disk snapshot is, and condemned in the round that condemns it.
+- **The upload.** A stop uploads the memory image after its disk snapshot
+  and before the record. A memory upload that fails is logged and the
+  stop stands, without memory.
+- **The restore.** A resume on a host with no image of its own for the
+  run fetches the remote one only when this host's `hostClass` is the
+  image's; otherwise nothing is fetched and the run boots from its disk.
+  Any failure of the fetch, the import or the restore boots the disk.
+  Before the pool is asked for a dataset the stream's header is held to
+  the run: its class, its size, its CPUs, and the GUID of the disk
+  snapshot the run is about to boot from.
+- **`hostClass`** is in `GET /v1/capacity` with `--vm-memory-snapshots`
+  on. M1 computed it and reported nothing.
+- **Explicit memory checkpoints.** `POST /v1/runs/{id}/checkpoint` with
+  `{"memory": true}` takes a disk snapshot and a memory snapshot of a
+  running VM, uploads both, and advances the record. A second one for
+  the run sooner than `--vm-memory-checkpoint-min` (default 10m) is 429.
+  With `{}` or `{"memory": false}` it takes a disk-only checkpoint at
+  once. After a host is lost a takeover resume comes back from the
+  checkpoint, from memory where the class matches.
+
+### What the fakes could not see
+
+Two defects passed every fake-based test, and on a host each alone would
+have made the feature nothing. Both were found by reading the new code
+against the code it sits beside, and the second was confirmed by the
+first live run before it was fixed.
+
+- **An imported image was sealed into a directory only root can enter.**
+  A stop's image has its directory opened to the VM restored from it
+  (0755: the hypervisor runs as another user, and reads the image through
+  its jail's read-only bind). The import left the directory as it was
+  created, 0700, which `verifyImage` accepts. Every cross-host resume
+  would have fallen back to the disk.
+- **No image from another host could restore.** An image carries the
+  saving VM's `config.json`, whose socket and Landlock paths are under
+  the saving host's runtime directory, named for that daemon's identity.
+  M1 required them under the restoring daemon's own. The first live run
+  resumed from the disk with "is not under this daemon's runtime
+  directory". They may now be under another daemon's runtime directory
+  of the same base, named as a daemon's is. Nothing saved is passed on:
+  both paths are replaced by the restoring VM's, as before. Another
+  base, or a directory not named as a daemon's, is still refused.
+
+The fakes miss both because the fake hypervisor writes no real
+configuration into an image, and reads a sealed one as the daemon.
+
+### Verified
+
+- Every gate of the handoff spec: `gofmt`, build, vet with each build tag
+  on `linux/amd64` and `linux/arm64`, the unit suite, the race suite.
+- **Revert proofs.** Each of these was removed in turn, and a test
+  failed: the host-class check before a fetch; collection's keep rule
+  and its same-round condemnation of an image with its disk snapshot;
+  the download's checks of the run, the tenant, the paired disk
+  snapshot, the expected key and the pinned stream hash, and its own
+  refusal of a v1 envelope (for a run still marked legacy, where the
+  store reads one); a manifest planted under an upload's ID; the
+  checkpoint rate limit; the decoder's refusals of an overlapping
+  extent, of one past the logical size, and of bytes after the sentinel;
+  the export's skipping of zero pages; the record's two sections having
+  to agree, and the stream hash it must carry; the import's checks of
+  the disk GUID, the class, the size and the CPUs; the sealed
+  directory's mode; the saved-configuration rule; the format rules of a
+  memory manifest and of a record naming one; the pins a resume passes
+  into its download; and, of the key operations below, each fix,
+  including, of the key-custody review's third pass: the read-back of a
+  missing chunk in each of its three answers, a pair's second pass, the
+  lock on a pair found late, the answer of a snapshot already moved, each
+  of a bulk pass's countings, a forged record told apart, a key given or
+  held, the tenant filter, and collection's keeping of an image while the
+  record names it beside its disk; and, of the two re-checks after it:
+  the instance in the fence, the upload count kept by the manager (a
+  periodic and an explicit checkpoint's refusal, a key push's, its
+  release), the cadence, the sample's instance, the look after the
+  record's write, the give-back's image in the registry, the charge after
+  a pause, a conflict followed once and kept when the second pass fails,
+  a pair under the new key with a leftover, a pair that did not move, an
+  image left with its record moved, the key the other half stands under,
+  each object counted once, a snapshot gone, a record naming no snapshot,
+  a key under the image's ID, and a bare 404.
+  Not isolated by any test, each a second line behind one that is
+  tested: the fetch's fallback on a download error raised after a
+  complete import (a corrupt image fails in the import first); the
+  resume's and the disk-only checkpoint's clearing of the registry's word
+  for an image (a stop clears it too); the release of a checkpoint's
+  local image at a stop and at the next checkpoint (another path releases
+  it there first); the give-back's carrying of `memorySnapshot` (no
+  failed resume is made in a test after the claim); a pinned image's not
+  being condemned with its disk snapshot (a pinned image's disk is
+  referenced whenever the image is worth reading); the bulk re-key's
+  one key per run, which keeps a pass from transcoding an image twice
+  rather than keeping anything safe; the checkpointer's skip of a run
+  whose upload is in flight, a failed checkpoint's mark left off another
+  Run, the booking of a capture's snapshot on the VM it was taken of,
+  and a pin's restore (each behind `beginCheckpointCapture`'s refusal,
+  the rate limit's own time, the capture's wait at a stop, and the pin's
+  equality); and the line a keep rule dropped, which marked a memory
+  image's disk snapshot as kept: redundant, since the record that keeps
+  the image names its disk.
+- **An M1 test was changed on the branch**,
+  `TestAMemoryImageIsNotResumedAfterTheRunMovedHosts`, to run with two
+  hosts of different classes, which leaves the case R1 is for uncovered.
+  `TestR1ARunComesBackToItsFirstHostFromTheSecondHostsMemory` is that
+  case: a run comes back to a host that keeps an older image of it, and
+  resumes the other host's image, never its own.
+- **Live: `TestVMOffHostMemory`**, on the small bare-metal x86-64 laptop
+  (Pentium Silver N5000, 3.7 GB, eMMC; Debian 13, kernel 6.12.117, ZFS
+  2.3.9, Cloud Hypervisor v54.1, the F1 golden image). Two daemons with
+  two pools on it, one bucket on versitygw 1.11 over loopback, one VM at
+  a time. **PASS** twice in a row with the code as merged (276 s and
+  294 s). The three runs before those failed: twice in the defects above
+  and in the test itself.
+  - Then five in a row on the branch as reviewed (the fifth on
+    `05510a4`). A sixth, on `d19dcb2`, failed in 37 s in the test's own
+    wait, before any stop: the script that starts the keeper writes its
+    pid file before it `exec`s into the process that holds the secret,
+    and the test waited for the file alone, then read the process's
+    environment at once. On a slow host under load the `exec` was still
+    to come (exit 1, no output). The same was reproduced on that host
+    with a keeper paused 0.3 s between the two; the wait is now on the
+    secret in the environment of the process the pid file names
+    (`86dbd45`). On that head the three passed again (284 s, 167 s,
+    162 s).
+  - A run stopped with its memory on one daemon resumed from that memory
+    on the other: its file, its process, its listening server and its
+    clock were back, the kernel reseeded (0 before, 1 after), and the
+    image is mapped privately over its whole length.
+  - A secret that existed only in a process's environment, so only in
+    the guest's memory, was back after the restore, and is in none of
+    the service's files in the clear.
+  - The imported image: `aes-256-gcm`, read-only, its directory root's
+    with mode 0755 and its three files root's with 0444.
+  - The second daemon stopped that VM with its memory again, and resumed
+    it from its own image (reseeds 1, then 2).
+  - An explicit memory checkpoint of a running VM; a second at once was
+    refused with 429. With the first daemon's host lost, a takeover on
+    the second came back from the checkpoint in memory, as the
+    checkpoint was: a file written after it was not there.
+  - Destroy and one collection left the bucket empty, and the standing
+    pool was as found.
+  - What it cost, on that host and with a 512 MiB guest (not
+    representative, and the disk is an eMMC):
+    - The memory image is 459 MiB in the bucket, in 32 objects: this
+      guest's memory was mostly not zero.
+    - The stop with memory: 35 s, the first on its pool, so the base
+      image went up with it.
+    - The resume on the other daemon: 1m41s and 1m59s. Nearly all of it
+      is the disk chain's restore from the bucket (914 MB in 1m35s), then
+      the memory image's import (about 17 s). The restore itself is
+      short: the hypervisor started in 55 ms, `vm.restore` took 156 ms,
+      `vm.resume` 2 ms, and the agent answered 5.7 s after that.
+    - The explicit memory checkpoint: 17 s, of which the guest was
+      paused 6.1 s and 6.4 s. Its memory image is 456 MiB, its disk
+      3.8 MiB.
+    - The takeover resume from that checkpoint on the other daemon: 28 s
+      and 30 s, about 20 s of it the memory image's import.
+
+### The key-custody review of PR #30, and what it changed
+
+An independent review (Fable 5.2, G3) found three defects, each
+reproduced by a failing test and fixed in `internal/offhost/rekey.go`
+and `internal/run/custody.go`:
+
+- **A stop's memory image stayed under the old key when the stop
+  snapshot was re-keyed by itself.** The record moved, the answer said
+  nothing remained under the old key, and the image still decrypted
+  whole for a holder of it. (The bulk route by key ID visits both
+  objects, which is why test 14 did not see it.) The image now moves
+  under the same key before the record does, and the re-key of a stop
+  already moved finishes an image left behind.
+- **A bulk re-key in local key custody minted a key per object.** The
+  record followed the last object visited, and a resume expecting the
+  record's key was refused the image. One key is minted per run.
+- **A key pushed to a running run dropped the memory image from the
+  running record**, so collection took the checkpoint's image for
+  unreferenced. The field is carried.
+
+It also found checks without a test that fails without them; each has
+one (`internal/offhost/memory_review_test.go`, and two tests in
+`internal/vm/r1_memory_test.go`): a manifest planted under a memory
+upload's ID, another tenant's or run's memory under this run's names,
+a v1 memory image of a legacy run, the format rules, a re-wrap carrying
+both fields, the pins a resume passes into its download, and the stream
+hash a sealed payload must carry (it was optional; without it the image
+was downloaded unpinned).
+
+A second pass found four defects in that fix, each reproduced:
+
+- **A damaged or missing memory image stranded the stop half
+  re-keyed.** The disk snapshot had moved, the record stayed under the
+  old key, and every retry failed the same way.
+- **The image re-keyed by itself moved the record without the disk.**
+- **An image whose pass answered pending or conflicted did not hold the
+  record back:** the record went under the new key naming an image under
+  the old one.
+- **A record naming the disk snapshot as its memory image sent the
+  re-key into itself**, for an ID whose lock it held.
+
+The rule now, in `movePair` (`internal/offhost/rekey.go`): the disk
+snapshot and the memory image of one stop move together, whichever is
+asked for, and the other one first, so that a failure there leaves the
+asked-for snapshot where it is. An image that cannot be used is no
+reason to stop: it is left where it is and counted while its manifest
+stands, as a resume leaves it for the disk. The record moves last, and
+only once both objects are under the new key. What a record names as a
+stop's image is held to what stands: a memory image pairing with that
+disk snapshot, never the snapshot itself. A bulk pass by key ID also
+goes by records still under an old key, so a pass cut short between
+its objects' move and the record's is finished by the next one.
+
+A third pass found no blocker, and four defects in that rule, each
+reproduced:
+
+- **A sound image moved by another re-key as it was read was classed
+  unusable.** A chunk of the attempt this pass had read of answered 404,
+  because the other re-key had deleted it; the record then moved under
+  one key naming a whole image under another. A missing chunk is now
+  told apart where it is read: the manifest is read once more, and one
+  that changed answers conflicted, which the pair's pass follows once;
+  one that stands is an image that cannot be used.
+- **A run written without key custody, with an image, did not migrate
+  whole** on a daemon without legacy read: the image was read under the
+  store's own policy for v1, not under the request's. It is read as the
+  request allows.
+- **Asked for by the single route, an image of such a run answered
+  "rekeyed" while its record stayed v1.** The record's legacy branch
+  follows an image too.
+- **One record of a run running on another host was counted three times
+  in a bulk pass, and every later pass transcoded its stop's objects
+  again.** A bulk pass counts a record once, counts a running record and
+  leaves it to the holder, and moves a record left under an old key onto
+  the key its objects already share, without transcoding them.
+
+Of its nits: an image that cannot be used counts once, whichever of the
+stop's halves says so; the other half of a stop found after the locks
+were taken is locked, or left to the pass that holds it; a snapshot
+already under the key answers as one about to move while its unusable
+image stands; and a bulk pass for one tenant leaves another tenant's
+record alone, as it leaves its snapshots. Of three guards it found held
+by no test, two have one (the one order a pair is locked in, and
+collection's keeping of an image while the record names it beside its
+disk), and the third was a second line behind the check tested in front
+of it, and is removed.
+
+A fourth pass found no blocker and five should-fixes, two of them new in
+that fix, each reproduced:
+
+- **Only the pair's conflict was followed once.** A conflict on the
+  asked-for snapshot left the stop with its record and disk under one
+  host's key and its sound image under another's, where no pass by the
+  old key ID could find it. One more whole pass follows a conflict on the
+  asked-for snapshot too; when that one fails, the conflict stands as the
+  answer.
+- **An image asked for by itself that could not be read** (gone, or not
+  whole) moved its disk snapshot away from its record, and every later
+  bulk pass moved the disk to one more key. The image is left and
+  counted, and the record moves to the disk's key: the end the same pass
+  reaches when the disk is what was asked for.
+- **A pair that did not move held only the record back.** With a
+  collection mid-decision on the image, the disk snapshot asked for moved
+  all the same, and the record under the old key named a disk under the
+  new one, which no resume led by it could open; and the image was
+  counted twice. The asked-for snapshot now stays with its pair, as the
+  rule says, and each object is counted once, whichever pass says so.
+- **A leftover attempt of the pair held the record back** until a
+  collection had aged it out. A pair under the new key is whole; what its
+  pass leaves under the old key is said, and holds nothing back.
+- **A running record naming no snapshot** (a run never stopped) was left
+  out of a pass by its key ID, which answered that nothing remained. It
+  is counted.
+
+Also from that pass: a bulk pass moves under the key the other half of
+the stop stands under already, so a pass cut short costs no second
+transcode; a snapshot that is gone is counted neither as remaining nor as
+one that cannot be used; a key given under the memory image's ID is taken
+for a lagging record; and the test that a bare storage 404 is not taken
+for a snapshot that cannot be used (a pair whose manifest vanishes right
+after its swap stops the whole re-key).
+
+**Open, for the owner:** whether a memory image may be uploaded at all
+without key custody. There it is sealed under a data key the fleet key
+wraps, as the run's disk snapshot is; the design's "never under the
+fleet key" was written for key custody. Refusing would deny the feature
+to a self-hosted daemon without `--remote-kms`, which is how the live
+run below was made.
+
+### Fifth key-custody pass and third data-path re-check
+
+The fifth pass found that a tenant or explicit-ID bulk rekey could select
+the target's current key and leave a stop unmoved. A pass by retiring key
+ID could also select a previously retired key. Bulk rekey now considers
+the disk's key only for an unreadable memory image whose usable disk can
+stay under that key. A disk that fails verification prevents the image
+from moving. Conflict retries keep the destination key and report the
+retry error. Single and bulk responses account for the record and both
+snapshots, including legacy objects and unusable images.
+
+The data-path re-check confirmed the checkpoint's VM identity fence and
+found three related failures. A completed caller snapshot now updates
+the run's wrapped key only if it still matches the key used at upload
+start. A stale checkpoint cannot change a resumed VM's schedule, and a
+late exec or file write cannot release a different Run's reservation.
+Regression tests cover key rotation during upload, checkpoint completion
+after resume and exec completion after takeover.
+
+Two reconcile observations remain open from source review. A reconcile
+can release an exclusive hold by run ID after forgetting its own Run.
+A delayed remote read may also apply an older generation to a running
+Run after its checkpoint advances the record. Both still need
+validation.
+
+The partial pool reclaim test also reproduced an unnecessary eviction
+when free space increased in two steps 300 ms apart. The stop now waits
+for two polling intervals without improvement after seeing progress,
+within the existing settle deadline.
+
+### The data-path review of PR #30, and what it changed
+
+An independent review (Fable 5.2) found one blocker and three
+should-fixes, three reproduced by failing tests; all are fixed.
+
+- **Blocker: a checkpoint's record could land over a later stop's.**
+  The guard before a checkpoint's record is written asked whether the
+  run was still running the same container, by a name a VM driver reuses
+  after a stop and a resume. So a checkpoint's upload in flight, the run
+  stopped and resumed on the same host, the upload ending: its record,
+  naming the checkpoint's older disk and memory, overwrote the stop's.
+  A takeover then came back from memory with the data of before the
+  stop, and the stop's snapshot was left for collection. The disk-only
+  form is on `main` since W4/C1 (the periodic checkpointer), reachable
+  on request through this PR's route. Every such guard now also holds
+  the run's container generation, which every stop advances.
+  **Worth an owner's attention: `main` carries the periodic form until
+  this merges, behind `--checkpoint-interval`.**
+- **A memory upload sat under the publish's one deadline.** One that
+  hung or ran out of time took the record's write with it: the stop was
+  not durable although its disk snapshot was in the bucket. An image's
+  upload, and its download on a resume, now have a quarter of a
+  publish's deadline of their own (never under a second).
+- **The explicit memory checkpoint charged its rate limit at capture**,
+  so a failure after that left 429 for the whole window. A failed
+  attempt is allowed again after a tenth of it, and still not at once.
+- **When a stop's record already stood** (a lost reply, or another
+  daemon's of the same stop), the registry took the attempt's memory
+  result rather than the record's.
+
+Also from that review, tests for checks that had none failing without
+them (`internal/vm/r1_review_test.go`, and more in
+`internal/offhost/memory_review_test.go`): an upload takes a manifest
+already standing under its image's ID only when it pairs with the disk
+snapshot asked for; collection keeps a memory image only beside the disk
+snapshot it pairs with; a record written while a collection reads keeps
+the image it names; a memory image uploaded while a collection reads
+keeps the disk snapshot it pairs with; a stop drops the registry's word
+of an earlier image; a destroy releases a checkpoint's local image; a
+takeover's running record still names the stop's image, so a second
+takeover comes back from it; and an import asks a pool below its reserve
+for nothing.
+
+Left as limits: a resume that is refused for capacity has fetched the
+image first (it is destroyed then); a hung image download holds a resume
+for a quarter of a publish's deadline, where the disk could boot at
+once; and a local image record that cannot be used (a wrong key, a
+corrupt image) is tried before the remote one, which is fetched only
+when no local record exists.
+
+The re-check of the data path (second pass) found that fence
+insufficient, and blocked on it. The container generation was a field of
+the registry's Run object, absent from a record, and zero in every Run
+built from one. A run that left this host and came back (stopped here,
+resumed and stopped on another host, resumed here again) was a new Run at
+generation zero: the generation a checkpoint taken before the first stop
+had captured. That checkpoint's upload, still going, took the VM running
+now for its own, booked its snapshot on it, and wrote its record over
+everything since, and a takeover came back with what the first stop made
+durable. Reproduced for a memory and for a disk-only checkpoint, and by a
+takeover in between. **The periodic form is on `main` behind
+`--checkpoint-interval` as the first was.** Now:
+
+- Every Run the manager registers takes the next instance number
+  (`registerRunLocked`), and every guard a checkpoint or a usage sample
+  holds is `sameVM` (`internal/run/checkpoint.go`): that instance, that
+  container generation, running. A usage sample of an earlier Run lands
+  on none built from a record.
+- What says a checkpoint's upload is in flight is the manager's, by run
+  (`checkpointUploads`), and no longer the Run's. A second checkpoint and
+  a key push wait on it on a Run built from a record too, and a stale
+  upload's end lifts no newer upload's hold. A stale periodic
+  checkpoint's failure moves no cadence of the VM running now.
+- The tests the re-check wrote for guards that had none are in the
+  repository (`internal/vm/r1_recheck_test.go`): a stop and a resume
+  while a checkpoint looks its snapshot over again; a run given back
+  still names its memory image, and the host that gave it back reports it
+  so; a destroy, a fork and a stop during an upload; a daemon's restart
+  in the middle of one and after one. The test of a checkpoint's local
+  image going counts what is on the host: it removed the image from the
+  list first, and passed with it still there.
+- A memory checkpoint that fails after the guest was paused for it (the
+  hypervisor's snapshot refused) is charged as one that fails later. It
+  was never charged, and a caller retrying in a loop paused the guest
+  again and again.
+
+Of what that pass read and did not run: a fork or a caller snapshot
+holding the run at the instant a memory checkpoint's upload ends throws
+that checkpoint away as busy, charged; it is left as a limit. With a
+publish deadline of a second or less the memory budget is the whole
+deadline, and a disk upload that used over three quarters of the
+deadline leaves the first attempt not durable, as the retry converges. A
+checkpoint's note that a first record was tried is not persisted before
+the write, as a stop's is; it need not be: a running Run is not saved
+with it, and after a restart the run is taken from its record, which has
+the generation.
+
+### Not run live
+
+- Two physical hosts. The two daemons above share one CPU, kernel,
+  hypervisor and guest kernel, so their classes are equal by
+  construction: a class mismatch is exercised by the unit tests only.
+- Pushed key custody with `memory` objects (the live test runs the
+  legacy format); a hosted S3 service; a host of the runbook's size;
+  arm64, where M1's note stands and no memory image is used.
+
+### Limits, and one open question
+
+- **A missing key is a disk boot, not a 428** (open question). In pushed
+  mode a resume whose disk chain is whole on this host, but whose memory
+  image is under a key the host lacks, boots from the disk and logs why.
+  Correct, and slower. Whether that should answer 428 for the memory
+  alone, so that the key can be supplied, is not decided.
+- A memory image that fails verification after its record is written
+  stays named by the record until the run's next stop or destroy. The
+  disk snapshot is what is durable.
+- Without remote storage a memory checkpoint is kept on its host only,
+  until the run's next checkpoint, stop or destroy, and nothing resumes
+  from it.
+- The checkpoint rate limit is kept in memory: a daemon's restart
+  forgets when a run was last checkpointed.
+- The upload is whole, never incremental, and a checkpoint pauses the
+  guest for the whole memory write (about 6 s for 512 MiB on the
+  laptop's eMMC).
+- A memory image's public section says its ID, run, tenant, paired disk
+  snapshot, sizes and key ID. Its host class, CPUs and stream hash are
+  sealed.
+- An image saved under a runtime base directory other than this
+  daemon's is refused, and the run boots from its disk.
+
+## 2026-11-28 — the merged work's first live runs: periodic checkpoints, rotation, caller snapshots, off-host, memory resume
+
+The entries above for K2, M2 and W4/C1 each say their work was not run
+live. On the R1 branch (PR #30), with R1 off, the `vmintegration` tests
+that cover them ran on the x86-64 laptop of the earlier entries (Pentium
+Silver N5000, 3.7 GB, eMMC; Debian 13, kernel 6.12.117, ZFS 2.3.9, Cloud
+Hypervisor v54.1, the F1 golden image), one test at a time, against
+versitygw 1.11 on loopback.
+
+| Test | Covers | Result |
+|---|---|---|
+| `TestVMOffHostPeriodicDiskCheckpointAndTakeover` | W4/C1 | PASS twice (140 s, 164 s). Its first live run. |
+| `TestVMKeyRotation` | rotation on a service with conditional writes (K2) | PASS (163 s), on its second run (below). |
+| `TestVMCallerSnapshots` | K2's writes | PASS (190 s). |
+| `TestVMOffHost` | off-host storage end to end | PASS (350 s). |
+| `TestVMMemoryResume` | M1 on the merged `main` | PASS (320 s). |
+
+What they showed beyond the pass:
+
+- A periodic checkpoint's first pass paused the VM for 43 to 54 ms and
+  stored 1.3 MB; after the first daemon's host was lost, the second
+  resumed from it with the same bytes.
+- Restores from the bucket on that host: 333 MB in 18 s, 336 MB in 20 s,
+  1.25 GB in four streams in 58 s. Destroy and one collection took the
+  bucket from 150 objects (1190 MiB) to none.
+- The same-host memory resume: stop with memory 9.1 s (median 7.0 s),
+  resume 4.4 s (median 3.5 s; from the disk 5.1 s). Of a restore, the
+  hypervisor started in 40 ms, `vm.restore` took 124 ms, and the agent
+  answered 4.3 s after.
+
+Two defects in the tests, fixed in PR #30:
+
+- `TestVMOffHostPeriodicDiskCheckpointAndTakeover` received the first
+  daemon's base image on the standing pool and left it there (842 MiB a
+  run). The next test, `TestVMKeyRotation`, took the leftover into its
+  baseline and failed "the standing pool is not as the test found it"
+  when its own reclaim removed it. The rotation's checks had passed. The
+  checkpoint test now clears the pool first and hands it back after, and
+  the clearing is one helper for every off-host test.
+- Its host loss closed the first daemon, which leaves VMs running. The
+  VM stayed in the first daemon's pool until the suite's teardown
+  waited for it to the timeout. `loseHost` now kills such VMs, and that
+  pool is destroyed under a deadline.
+
+Still not run live, for want of a live test: M2's paused grace, and
+pushed key custody (K3, K4), memory images under it included. Nor two
+physical hosts, nor a hosted S3 service.

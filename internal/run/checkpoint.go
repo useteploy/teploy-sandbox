@@ -30,6 +30,14 @@ import (
 // against the previous durable upload and advances the run's remote record one
 // generation (state "running", snapshot <checkpoint>, sealed pin updated) so a
 // takeover after host loss restores the newest durable checkpoint or stop.
+//
+// A checkpoint's record is written only for the VM the checkpoint was
+// taken of, still running. The run's name is not enough to tell that (a
+// VM driver may reuse it after a stop and a resume, and a record from
+// before the stop would then stand over the stop's own), and neither is
+// the run's container generation alone (a Run built from a record, for a
+// run that left this host and came back, starts again at zero): every
+// such guard is sameVM, on the Run's instance and its generation.
 
 const (
 	// MinCheckpointSec is the shortest per-run checkpoint cadence allowed.
@@ -56,14 +64,24 @@ type DiskCheckpointer interface {
 	CheckpointSnapshot(ctx context.Context, containerID, imageRef string) (pause time.Duration, err error)
 }
 
-// CheckpointInfo describes the most recent completed periodic disk checkpoint
-// of a run, reported in remote.lastCheckpoint.
+// CheckpointRequest is the POST /v1/runs/{id}/checkpoint body (R1, §4.2).
+type CheckpointRequest struct {
+	// Memory requests a paired memory+disk checkpoint of a running VM
+	// (requires --vm-memory-snapshots, rate-limited by --vm-memory-checkpoint-min).
+	Memory bool `json:"memory,omitempty"`
+}
+
+// CheckpointInfo describes the most recent completed disk or memory checkpoint
+// of a run, reported in remote.lastCheckpoint and POST /v1/runs/{id}/checkpoint.
 type CheckpointInfo struct {
-	At          time.Time `json:"at"`
-	Snapshot    string    `json:"snapshot"`
-	PauseMs     int64     `json:"pauseMs"`
-	StoredBytes int64     `json:"storedBytes,omitempty"`
-	Incremental bool      `json:"incremental,omitempty"`
+	At                time.Time `json:"at"`
+	Snapshot          string    `json:"snapshot"`
+	PauseMs           int64     `json:"pauseMs"`
+	StoredBytes       int64     `json:"storedBytes,omitempty"`
+	Incremental       bool      `json:"incremental,omitempty"`
+	Memory            bool      `json:"memory,omitempty"`
+	MemoryImage       string    `json:"memoryImage,omitempty"`
+	MemoryStoredBytes int64     `json:"memoryStoredBytes,omitempty"`
 }
 
 func cloneCheckpointInfo(in *CheckpointInfo) *CheckpointInfo {
@@ -122,6 +140,17 @@ func (m *Manager) resolveCheckpointInterval(reqSec int, inherit time.Duration) (
 	return m.CheckpointInterval, nil
 }
 
+// sameVM says whether live is the VM current was a copy of, still: the same
+// Run (its instance), running, in the same container generation of it. Work
+// started for a VM and finished after a stop and a resume, or after the run
+// left this host and came back as another Run, is not to land on what runs
+// now: a record written then stands over the stop's own.
+func sameVM(live, current *Run) bool {
+	return live.instance == current.instance &&
+		live.usageGen == current.usageGen &&
+		live.State == StateRunning && live.ContainerID == current.ContainerID
+}
+
 // waitCapture waits for any in-flight short local checkpoint capture on id to
 // finish before Stop, Fork, caller Snapshot, or Destroy checks exclusivity.
 func (m *Manager) waitCapture(ctx context.Context, id string) error {
@@ -177,7 +206,7 @@ func (m *Manager) beginCheckpointCapture(id string) (snapshot *Run, endCapture f
 	current, exists := m.runs[id]
 	if !exists || current.State != StateRunning || current.ContainerID == "" ||
 		current.pendingCleanup || current.exclusive || current.removing ||
-		current.capturing || current.checkpointUploading || current.checkpointAdvancing {
+		current.capturing || m.uploadingLocked(id) || current.checkpointAdvancing {
 		return nil, nil, nil, false
 	}
 	if current.Remote != nil && current.Remote.State == RemoteSuperseded {
@@ -186,7 +215,7 @@ func (m *Manager) beginCheckpointCapture(id string) (snapshot *Run, endCapture f
 	done := make(chan struct{})
 	current.capturing = true
 	current.captureDone = done
-	current.checkpointUploading = true
+	m.beginUploadLocked(id)
 	copied := *current
 	copied.checkpoints = slices.Clone(current.checkpoints)
 
@@ -206,9 +235,7 @@ func (m *Manager) beginCheckpointCapture(id string) (snapshot *Run, endCapture f
 	endUpload = func() {
 		upOnce.Do(func() {
 			m.mu.Lock()
-			if live, exists := m.runs[id]; exists {
-				live.checkpointUploading = false
-			}
+			m.endUploadLocked(id)
 			m.mu.Unlock()
 		})
 	}
@@ -276,8 +303,30 @@ func (m *Manager) checkpointViewLocked(live *Run, view *Run) {
 // unchanged, retries uploading the newest local checkpoint without pausing the
 // VM again). Returns (info, taken, err).
 func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo, bool, error) {
+	return m.checkpointDiskRun(ctx, id, false)
+}
+
+func (m *Manager) checkpointDiskRun(ctx context.Context, id string, forceCapture bool) (*CheckpointInfo, bool, error) {
 	current, endCapture, endUpload, ok := m.beginCheckpointCapture(id)
 	if !ok {
+		if forceCapture {
+			m.mu.Lock()
+			live, exists := m.runs[id]
+			if !exists {
+				m.mu.Unlock()
+				return nil, false, ErrNotFound
+			}
+			state := live.State
+			superseded := live.Remote != nil && live.Remote.State == RemoteSuperseded
+			m.mu.Unlock()
+			if state == StateStopped {
+				return nil, false, stoppedErr(id)
+			}
+			if superseded {
+				return nil, false, fmt.Errorf("%w: run %s was taken over by another daemon", ErrRemoteConflict, id)
+			}
+			return nil, false, ErrBusy
+		}
 		return nil, false, nil
 	}
 	defer endCapture()
@@ -285,7 +334,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 
 	scheduleNext := func() {
 		m.mu.Lock()
-		if live, exists := m.runs[id]; exists && live.checkpointInterval > 0 {
+		if live, exists := m.runs[id]; exists && sameVM(live, current) && live.checkpointInterval > 0 {
 			live.nextCheckpointAt = m.now().Add(live.checkpointInterval)
 		}
 		m.mu.Unlock()
@@ -302,7 +351,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 
 	dc, hasDC := m.runtime.(DiskCheckpointer)
 	reuseLocal := false
-	if hasDC {
+	if hasDC && !forceCapture {
 		written, err := dc.DiskWrittenSince(ctx, current.ContainerID, dirtyRef)
 		if err != nil {
 			m.log.Warn("checkpoint dirty check failed; proceeding with checkpoint", "id", id, "error", err)
@@ -370,7 +419,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 	)
 	m.mu.Lock()
 	live, exists := m.runs[id]
-	if !exists || live.State != StateRunning || live.ContainerID != current.ContainerID {
+	if !exists || !sameVM(live, current) {
 		m.mu.Unlock()
 		endCapture()
 		if !reuseLocal {
@@ -416,7 +465,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 	if m.OffHost == nil {
 		info := &CheckpointInfo{At: capturedAt, Snapshot: localSnapshotID(ref), PauseMs: pauseMs}
 		m.mu.Lock()
-		if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID {
+		if live, exists := m.runs[id]; exists && sameVM(live, current) {
 			live.lastCheckpoint = info
 			if live.checkpointInterval > 0 {
 				live.nextCheckpointAt = m.now().Add(live.checkpointInterval)
@@ -465,7 +514,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 	// checkpointAdvancing (B2 + Should-fix 1).
 	m.mu.Lock()
 	live, exists = m.runs[id]
-	if !exists || live.State != StateRunning || live.ContainerID != current.ContainerID ||
+	if !exists || !sameVM(live, current) ||
 		live.removing || live.exclusive || (live.Remote != nil && live.Remote.State == RemoteSuperseded) {
 		m.mu.Unlock()
 		return nil, false, nil
@@ -499,11 +548,14 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 		writeKey = live.remoteKey
 	}
 	prevPinKID, prevPinSHA := live.remotePinKID, live.remotePinSHA256
+	prevRemoteMem := live.remoteMemory
 	setPinKID, setPinSHA := prevPinKID, prevPinSHA
 	if uploaded.KID != "" || uploaded.StreamSHA256 != "" {
 		live.remotePinKID, live.remotePinSHA256 = uploaded.KID, uploaded.StreamSHA256
 		setPinKID, setPinSHA = uploaded.KID, uploaded.StreamSHA256
 	}
+	// Disk-only checkpoint supersedes any older off-host memory image.
+	live.remoteMemory = nil
 	payload := m.remotePayloadLocked(live)
 	ports := slices.Clone(live.accessPorts)
 	writeTenant := live.tenant
@@ -516,10 +568,10 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 	defer endAdvance()
 
 	advCtx, cancelAdv := context.WithTimeout(ctx, checkpointAdvanceTimeout)
-	landedGen, writtenKey, advErr := m.advanceCheckpointRecord(advCtx, id, generation, ref, payload, writeKey, writeTenant, origKID)
+	landedGen, writtenKey, advErr := m.advanceCheckpointRecord(advCtx, id, generation, ref, "", payload, writeKey, writeTenant, origKID)
 	cancelAdv()
 	if advErr != nil {
-		m.restoreCheckpointPin(id, current.ContainerID, setPinKID, setPinSHA, prevPinKID, prevPinSHA)
+		m.restoreCheckpointPin(current, setPinKID, setPinSHA, prevPinKID, prevPinSHA, prevRemoteMem)
 		endAdvance()
 		scheduleNext()
 		if errors.Is(advErr, ErrRemoteConflict) {
@@ -536,7 +588,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 	// then release checkpointAdvancing immediately so Stop/Destroy/Fork do not
 	// wait on Verify!
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID {
+	if live, exists := m.runs[id]; exists && sameVM(live, current) {
 		if landedGen > live.remoteGen {
 			live.remoteGen = landedGen
 		}
@@ -573,7 +625,7 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 	}
 	var releaseOldBase []string
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists && live.State == StateRunning && live.ContainerID == current.ContainerID &&
+	if live, exists := m.runs[id]; exists && sameVM(live, current) &&
 		!live.removing && !live.exclusive {
 		if live.base != "" && live.base != ref && !slices.Contains(live.checkpoints, live.base) {
 			releaseOldBase = append(releaseOldBase, live.base)
@@ -599,16 +651,17 @@ func (m *Manager) CheckpointRun(ctx context.Context, id string) (*CheckpointInfo
 // with a lost answer (B1). In custody mode, the catch-up branch requires
 // latest.KID to match origKID so a lost-reply key rotation record is never
 // built on.
-func (m *Manager) advanceCheckpointRecord(ctx context.Context, id string, generation uint64, ref string, payload []byte, key, tenant, origKID string) (landedGen uint64, writtenKey string, err error) {
+func (m *Manager) advanceCheckpointRecord(ctx context.Context, id string, generation uint64, ref, memorySnapshot string, payload []byte, key, tenant, origKID string) (landedGen uint64, writtenKey string, err error) {
 	for try := 0; try < 2; try++ {
 		writtenKey, err = m.OffHost.Advance(ctx, RemoteRecord{
-			Run:        id,
-			Generation: generation + 1,
-			State:      RecordRunning,
-			Snapshot:   ref,
-			Payload:    payload,
-			Key:        key,
-			Tenant:     tenant,
+			Run:            id,
+			Generation:     generation + 1,
+			State:          RecordRunning,
+			Snapshot:       ref,
+			MemorySnapshot: memorySnapshot,
+			Payload:        payload,
+			Key:            key,
+			Tenant:         tenant,
 		})
 		if err == nil {
 			return generation + 1, writtenKey, nil
@@ -622,7 +675,7 @@ func (m *Manager) advanceCheckpointRecord(ctx context.Context, id string, genera
 		}
 		kidMatches := origKID == "" || latest.KID == origKID
 		switch {
-		case latest.Mine && latest.State == RecordRunning && latest.Snapshot == ref && latest.Generation > generation && kidMatches:
+		case latest.Mine && latest.State == RecordRunning && latest.Snapshot == ref && latest.MemorySnapshot == memorySnapshot && latest.Generation > generation && kidMatches:
 			// This exact checkpoint record already landed (lost response).
 			k := latest.Key
 			if k == "" {
@@ -646,14 +699,372 @@ func (m *Manager) advanceCheckpointRecord(ctx context.Context, id string, genera
 
 // restoreCheckpointPin restores prevPin only if the run is still the same
 // running instance and still carries the exact pin this attempt installed (S5).
-func (m *Manager) restoreCheckpointPin(id, containerID, setKID, setSHA, prevKID, prevSHA string) {
+func (m *Manager) restoreCheckpointPin(current *Run, setKID, setSHA, prevKID, prevSHA string, prevRemoteMem *RemoteMemoryMeta) {
 	m.mu.Lock()
-	if live, exists := m.runs[id]; exists &&
-		live.State == StateRunning && live.ContainerID == containerID &&
+	if live, exists := m.runs[current.ID]; exists &&
+		sameVM(live, current) &&
 		live.remotePinKID == setKID && live.remotePinSHA256 == setSHA {
 		live.remotePinKID, live.remotePinSHA256 = prevKID, prevSHA
+		live.remoteMemory = prevRemoteMem
 	}
 	m.mu.Unlock()
+}
+
+// CheckpointExplicit implements POST /v1/runs/{id}/checkpoint (R1, §4.2).
+// With req.Memory == false it takes an immediate disk-only checkpoint.
+// With req.Memory == true it takes a paired disk+memory checkpoint of a running
+// VM, rate-limited per run by --vm-memory-checkpoint-min (default 10m), and
+// uploads both off-host when remote storage is configured.
+func (m *Manager) CheckpointExplicit(ctx context.Context, id string, req CheckpointRequest) (*CheckpointInfo, error) {
+	if _, ok := m.runtime.(DiskCheckpointer); !ok {
+		return nil, fmt.Errorf("%w: checkpoints require the vm driver", ErrBadRequest)
+	}
+	if !req.Memory {
+		info, _, err := m.checkpointDiskRun(ctx, id, true)
+		return info, err
+	}
+	rmk := m.remoteMemoryKeeper()
+	if rmk == nil {
+		return nil, fmt.Errorf("%w: memory checkpoints require --vm-memory-snapshots", ErrBadRequest)
+	}
+	minInterval := m.memoryCheckpointMin()
+
+	// Atomically validate state, enforce rate limit, and reserve the
+	// capture and the upload under m.mu so concurrent memory checkpoints
+	// cannot bypass the per-run rate limit.
+	m.mu.Lock()
+	live, ok := m.runs[id]
+	if !ok {
+		m.mu.Unlock()
+		return nil, ErrNotFound
+	}
+	if live.State == StateStopped {
+		m.mu.Unlock()
+		return nil, stoppedErr(id)
+	}
+	if live.Remote != nil && live.Remote.State == RemoteSuperseded {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: run %s was taken over by another daemon", ErrRemoteConflict, id)
+	}
+	if live.pendingCleanup || live.exclusive || live.removing || live.capturing || m.uploadingLocked(id) || live.checkpointAdvancing {
+		m.mu.Unlock()
+		return nil, ErrBusy
+	}
+	// A failed attempt paused the guest for nothing: the next is allowed
+	// after a tenth of the window, soon enough to retry and not so soon
+	// that a caller retrying in a loop pauses the guest again and again.
+	window := minInterval
+	if live.lastMemoryCheckpointFailed {
+		window = max(minInterval/10, time.Second)
+	}
+	now := m.now()
+	if !live.lastMemoryCheckpointAt.IsZero() && now.Sub(live.lastMemoryCheckpointAt) < window {
+		wait := window - now.Sub(live.lastMemoryCheckpointAt)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: memory checkpoints are limited to once per %s per run (try again in %s)", ErrTooManyRequests, minInterval, wait.Round(time.Second))
+	}
+	done := make(chan struct{})
+	live.capturing = true
+	live.captureDone = done
+	uploading := m.OffHost != nil
+	if uploading {
+		m.beginUploadLocked(id)
+	}
+	current := *live
+	current.remoteBases = cloneBases(live.remoteBases)
+	m.mu.Unlock()
+
+	var capOnce sync.Once
+	endCapture := func() {
+		capOnce.Do(func() {
+			m.mu.Lock()
+			if live, exists := m.runs[id]; exists && live.captureDone == done {
+				live.capturing = false
+				live.captureDone = nil
+			}
+			m.mu.Unlock()
+			close(done)
+		})
+	}
+	var upOnce sync.Once
+	endUpload := func() {
+		if !uploading {
+			return
+		}
+		upOnce.Do(func() {
+			m.mu.Lock()
+			m.endUploadLocked(id)
+			m.mu.Unlock()
+		})
+	}
+	defer endCapture()
+	defer endUpload()
+	// The rate limit is charged when the capture is booked. An attempt
+	// that fails after that is remembered, for the window above.
+	var charged, succeeded bool
+	defer func() {
+		if !charged {
+			return
+		}
+		m.mu.Lock()
+		if live, exists := m.runs[id]; exists && live.instance == current.instance {
+			live.lastMemoryCheckpointFailed = !succeeded
+		}
+		m.mu.Unlock()
+	}()
+
+	if err := m.makeMemoryRoom(ctx, m.MemoryImages.MemoryNeedsBytes(current.limits.MemoryMB)); err != nil {
+		m.log.Warn("pool space could not be checked before memory checkpoint", "id", id, "error", err)
+	}
+
+	ref := m.newSnapshotRef()
+	memImg, pause, note, err := rmk.SaveMemoryCheckpoint(ctx, id, current.ContainerID, ref)
+	if err != nil || memImg == nil {
+		// A capture that fails once the guest is paused (the hypervisor's
+		// snapshot refused, a resume that did not answer) paused it for
+		// nothing. It is charged as an attempt that fails later is, so that
+		// a caller retrying in a loop does not pause the guest again and
+		// again.
+		if pause > 0 {
+			m.mu.Lock()
+			if live, exists := m.runs[id]; exists && live.instance == current.instance {
+				live.lastMemoryCheckpointAt = m.now()
+			}
+			m.mu.Unlock()
+			charged = true
+		}
+		if err != nil {
+			return nil, err
+		}
+		m.releaseImages([]string{ref})
+		if note == "" {
+			note = "memory image was not saved"
+		}
+		return nil, fmt.Errorf("memory checkpoint failed: %s", note)
+	}
+	capturedAt := m.now()
+	pauseMs := pause.Milliseconds()
+
+	var (
+		released       []string
+		prevCpMem      *MemoryImage
+		uploadBase     string
+		uploadKey      string
+		uploadTenant   string
+		uploadBases    map[string]string
+		origKID        string
+		unpinUpload    func()
+		localOnlyReply *CheckpointInfo
+	)
+	m.mu.Lock()
+	live, exists := m.runs[id]
+	if !exists || !sameVM(live, &current) {
+		m.mu.Unlock()
+		m.releaseImages([]string{ref})
+		m.releaseMemory(memImg)
+		return nil, ErrBusy
+	}
+	live.lastMemoryCheckpointAt = capturedAt
+	charged = true
+	live.lastCapturedAt = capturedAt
+	live.lastCapturedPauseMs = pauseMs
+	live.checkpoints = append(live.checkpoints, ref)
+	for len(live.checkpoints) > maxLocalCheckpoints {
+		oldest := live.checkpoints[0]
+		live.checkpoints = live.checkpoints[1:]
+		if oldest != live.base && oldest != ref {
+			released = append(released, oldest)
+		}
+	}
+	prevCpMem = live.checkpointMemory
+	live.checkpointMemory = memImg
+	if m.OffHost == nil {
+		info := &CheckpointInfo{
+			At:          capturedAt,
+			Snapshot:    localSnapshotID(ref),
+			PauseMs:     pauseMs,
+			Memory:      true,
+			MemoryImage: memImg.ID,
+		}
+		live.lastCheckpoint = info
+		localOnlyReply = cloneCheckpointInfo(info)
+	} else {
+		uploadBase = live.base
+		uploadKey = live.remoteKey
+		uploadTenant = live.tenant
+		uploadBases = cloneBases(live.remoteBases)
+		origKID = live.remoteKID
+		unpinUpload = m.pinLocked(ref, uploadBase)
+	}
+	m.mu.Unlock()
+
+	if unpinUpload != nil {
+		defer unpinUpload()
+	}
+	endCapture()
+	m.releaseImages(released)
+	m.releaseMemory(prevCpMem)
+	m.persist()
+
+	if localOnlyReply != nil {
+		m.log.Info("explicit memory checkpoint captured locally", "id", id, "snapshot", localOnlyReply.Snapshot, "memoryImage", memImg.ID, "pauseMs", pauseMs)
+		succeeded = true
+		return localOnlyReply, nil
+	}
+
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, m.publishTimeout())
+	defer cancelUpload()
+	uploaded, err := m.upload(uploadCtx, UploadRequest{
+		Run:     id,
+		Ref:     ref,
+		Base:    uploadBase,
+		Key:     uploadKey,
+		Purpose: PurposeStop,
+		Tenant:  uploadTenant,
+		Bases:   uploadBases,
+	})
+	if err != nil {
+		return nil, err
+	}
+	custodyOn := m.custody() != nil
+	if custodyOn && (uploaded.KID == "" || uploaded.StreamSHA256 == "") {
+		return nil, fmt.Errorf("%w: uploaded checkpoint snapshot %s has no authenticated custody pin", ErrRemoteUnavailable, uploaded.ID)
+	}
+	writeKey := uploaded.Key
+	if writeKey == "" {
+		writeKey = uploadKey
+	}
+	remoteMem, err := m.uploadMemoryImage(uploadCtx, id, ref, uploaded.ID, writeKey, uploadTenant, memImg)
+	if err != nil {
+		return nil, fmt.Errorf("upload memory checkpoint image: %w", err)
+	}
+	if remoteMem == nil {
+		return nil, errors.New("off-host memory uploads are not supported by this remote service")
+	}
+
+	// Phase 2b: serialize record advance behind checkpointAdvancing.
+	m.mu.Lock()
+	live, exists = m.runs[id]
+	if !exists || !sameVM(live, &current) ||
+		live.removing || live.exclusive || (live.Remote != nil && live.Remote.State == RemoteSuperseded) {
+		m.mu.Unlock()
+		return nil, ErrBusy
+	}
+	if custodyOn && origKID != "" && live.remoteKID != origKID {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: run %s key rotated during memory checkpoint upload", ErrBusy, id)
+	}
+	advDone := make(chan struct{})
+	live.checkpointAdvancing = true
+	live.checkpointAdvanceDone = advDone
+	var advOnce sync.Once
+	endAdvance := func() {
+		advOnce.Do(func() {
+			m.mu.Lock()
+			if live, exists := m.runs[id]; exists && live.checkpointAdvanceDone == advDone {
+				live.checkpointAdvancing = false
+				live.checkpointAdvanceDone = nil
+			}
+			m.mu.Unlock()
+			close(advDone)
+		})
+	}
+
+	generation := live.remoteGen
+	if writeKey == "" {
+		writeKey = live.remoteKey
+	}
+	prevPinKID, prevPinSHA := live.remotePinKID, live.remotePinSHA256
+	prevRemoteMem := live.remoteMemory
+	setPinKID, setPinSHA := prevPinKID, prevPinSHA
+	if uploaded.KID != "" || uploaded.StreamSHA256 != "" {
+		live.remotePinKID, live.remotePinSHA256 = uploaded.KID, uploaded.StreamSHA256
+		setPinKID, setPinSHA = uploaded.KID, uploaded.StreamSHA256
+	}
+	live.remoteMemory = cloneRemoteMemoryMeta(remoteMem)
+	payload := m.remotePayloadLocked(live)
+	ports := slices.Clone(live.accessPorts)
+	writeTenant := live.tenant
+	if generation == 0 {
+		live.firstRecordTried = true
+	}
+	m.mu.Unlock()
+	defer endAdvance()
+
+	advCtx, cancelAdv := context.WithTimeout(ctx, checkpointAdvanceTimeout)
+	landedGen, writtenKey, advErr := m.advanceCheckpointRecord(advCtx, id, generation, ref, remoteMem.ID, payload, writeKey, writeTenant, origKID)
+	cancelAdv()
+	if advErr != nil {
+		m.restoreCheckpointPin(&current, setPinKID, setPinSHA, prevPinKID, prevPinSHA, prevRemoteMem)
+		endAdvance()
+		if errors.Is(advErr, ErrRemoteConflict) {
+			recCtx, cancelRec := context.WithTimeout(context.WithoutCancel(ctx), checkpointAdvanceTimeout)
+			_ = m.reconcileRun(recCtx, id, false)
+			cancelRec()
+		}
+		return nil, remoteErr(advErr)
+	}
+
+	m.mu.Lock()
+	if live, exists := m.runs[id]; exists && sameVM(live, &current) {
+		if landedGen > live.remoteGen {
+			live.remoteGen = landedGen
+		}
+		live.remoteHeld = true
+		if writtenKey != "" {
+			live.remoteKey = writtenKey
+			if kid := kidFromWrapped(writtenKey); kid != "" {
+				live.remoteKID = kid
+				live.remoteLegacy = false
+			}
+		}
+		recordCarriesPortsLocked(live, ports)
+	}
+	m.mu.Unlock()
+	endAdvance()
+	m.persist()
+
+	if err := m.OffHost.Verify(uploadCtx, ref); err != nil {
+		return nil, err
+	}
+	if ohm := m.offHostMemory(); ohm != nil {
+		if vErr := ohm.VerifyMemory(uploadCtx, remoteMem.ID); vErr != nil {
+			m.log.Warn("memory checkpoint verification failed after record advance; disk snapshot remains durable", "id", id, "image", remoteMem.ID, "error", vErr)
+		}
+	}
+
+	info := &CheckpointInfo{
+		At:                capturedAt,
+		Snapshot:          uploaded.ID,
+		PauseMs:           pauseMs,
+		StoredBytes:       uploaded.StoredBytes,
+		Incremental:       uploaded.Incremental,
+		Memory:            true,
+		MemoryImage:       remoteMem.ID,
+		MemoryStoredBytes: remoteMem.StoredBytes,
+	}
+	var releaseOldBase []string
+	m.mu.Lock()
+	if live, exists := m.runs[id]; exists && sameVM(live, &current) &&
+		!live.removing && !live.exclusive {
+		if live.base != "" && live.base != ref && !slices.Contains(live.checkpoints, live.base) {
+			releaseOldBase = append(releaseOldBase, live.base)
+		}
+		live.base = ref
+		live.lastCheckpoint = info
+		if live.checkpointInterval > 0 {
+			live.nextCheckpointAt = m.now().Add(live.checkpointInterval)
+		}
+	}
+	m.mu.Unlock()
+	m.releaseImages(releaseOldBase)
+	m.persist()
+
+	m.log.Info("explicit memory checkpoint durable",
+		"id", id, "generation", landedGen, "snapshot", uploaded.ID, "memoryImage", remoteMem.ID,
+		"pauseMs", pauseMs, "storedBytes", uploaded.StoredBytes, "memoryStoredBytes", remoteMem.StoredBytes)
+	succeeded = true
+	return cloneCheckpointInfo(info), nil
 }
 
 // dueCheckpoints returns the sorted IDs of running runs whose checkpoint
@@ -663,7 +1074,7 @@ func (m *Manager) dueCheckpoints() []string {
 	var due []string
 	m.mu.Lock()
 	for id, current := range m.runs {
-		if current.State != StateRunning || current.checkpointInterval <= 0 || current.checkpointUploading || current.checkpointAdvancing {
+		if current.State != StateRunning || current.checkpointInterval <= 0 || m.uploadingLocked(id) || current.checkpointAdvancing {
 			continue
 		}
 		if current.nextCheckpointAt.IsZero() {

@@ -149,9 +149,9 @@ func TestValidateExecEnv(t *testing.T) {
 	}
 }
 
-// Root keeps the full hardening; the non-root sandbox user gives up exactly
-// no-new-privileges (which is what blocks sudo) and the AUDIT_WRITE drop
-// (sudo prints an audit warning on every call without it), nothing else.
+// Root and the non-root sandbox user get the same hardening: the run user
+// keeps no-new-privileges (no setuid path to root) and does not get
+// AUDIT_WRITE back — the sandbox images no longer ship sudo.
 func TestCreateArgsUser(t *testing.T) {
 	base := CreateSpec{Name: "r1", Image: "img", MemoryMB: 1024, CPUs: 1, Pids: 256, Network: NetworkNone}
 	for _, user := range []string{"", RootUser} {
@@ -168,12 +168,12 @@ func TestCreateArgsUser(t *testing.T) {
 	spec := base
 	spec.User = "ship"
 	args := strings.Join((&DockerRuntime{}).createArgs(spec), " ")
-	for _, want := range []string{"--user ship", "--cap-drop NET_RAW", "--cap-drop MKNOD", "--init", "--network none"} {
+	for _, want := range []string{"--user ship", "--security-opt no-new-privileges", "--cap-drop NET_RAW", "--cap-drop MKNOD", "--cap-drop AUDIT_WRITE", "--init", "--network none"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("non-root: missing %q in %q", want, args)
 		}
 	}
-	for _, bad := range []string{"no-new-privileges", "--cap-drop AUDIT_WRITE", "--user 0:0", "--privileged"} {
+	for _, bad := range []string{"--user 0:0", "--privileged", "--cap-add"} {
 		if strings.Contains(args, bad) {
 			t.Errorf("non-root: %q must not appear: %q", bad, args)
 		}

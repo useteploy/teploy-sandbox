@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -80,6 +81,41 @@ type MemoryImage struct {
 	// say what changed.
 	Hypervisor string `json:"hypervisor,omitempty"`
 	Kernel     string `json:"kernel,omitempty"`
+}
+
+// RemoteMemoryMeta describes an off-host memory image paired with a run's
+// disk snapshot (R1). It travels inside the run's sealed record payload (never
+// carrying any host-local ZFS encryption key) so a resuming host can check
+// hostClass compatibility before fetching any memory chunks and verify the
+// authenticated stream SHA-256 pin.
+type RemoteMemoryMeta struct {
+	ID           string `json:"id"`
+	Disk         string `json:"disk"`
+	Class        string `json:"class"`
+	Hypervisor   string `json:"hypervisor,omitempty"`
+	Kernel       string `json:"kernel,omitempty"`
+	CPUs         int    `json:"cpus"`
+	MemoryMB     int    `json:"memoryMb"`
+	StreamSHA256 string `json:"streamSha256,omitempty"`
+	StoredBytes  int64  `json:"storedBytes,omitempty"`
+}
+
+func cloneRemoteMemoryMeta(m *RemoteMemoryMeta) *RemoteMemoryMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+// validRemoteMemoryMeta is whether a sealed payload's remoteMemory can be
+// followed. The stream hash is required: it is the pin to the image's
+// sealed section, and without it a download would take any attempt
+// standing under the image's ID.
+func validRemoteMemoryMeta(m RemoteMemoryMeta) bool {
+	pinned := len(m.StreamSHA256) == 64 && strings.Trim(m.StreamSHA256, "0123456789abcdef") == ""
+	return memoryID(m.ID) && m.Class != "" && len(m.Class) <= 128 &&
+		m.Disk != "" && m.MemoryMB > 0 && m.CPUs > 0 && m.CPUs <= 4096 && pinned
 }
 
 // What a stopped run says of its memory image (`memory.state` on the
@@ -174,6 +210,18 @@ type MemoryKeeper interface {
 	// MemoryNeedsBytes is the most an image of a guest of memoryMB may
 	// take on the pool.
 	MemoryNeedsBytes(memoryMB int) int64
+}
+
+// RemoteMemoryKeeper is an optional extension of MemoryKeeper implemented by
+// the VM driver when --vm-memory-snapshots is enabled (R1): it reports this
+// host's compatibility class, streams sealed memory images in/out as sparse
+// extent streams for off-host storage, and takes explicit memory checkpoints of
+// running VMs.
+type RemoteMemoryKeeper interface {
+	HostClass() string
+	ExportMemory(ctx context.Context, runID string, image *MemoryImage, w io.Writer) error
+	ImportMemory(ctx context.Context, runID, snapshotRef string, memoryMB, cpus int, r io.Reader) (*MemoryImage, error)
+	SaveMemoryCheckpoint(ctx context.Context, runID, containerID, snapshotRef string) (image *MemoryImage, pause time.Duration, note string, err error)
 }
 
 // PausedKeeper is an optional extension of MemoryKeeper implemented by a
@@ -513,35 +561,29 @@ func (m *Manager) hasMemoryImages() bool {
 // holds still: ZFS frees a big dataset over several transaction groups
 // (the pool's `freeing`), so the first reading to move may show only
 // part of what went, and taking the rest as still missing would evict
-// another image for room already on its way. A reading is settled when
-// the next one, a poll later, is no lower, or when the deadline comes.
+// another image for room already on its way. After a decrease, allow
+// two polling intervals for further progress, bounded by the deadline.
 func (m *Manager) memoryRoomShown(ctx context.Context, need, before int64, deadline time.Time) (short int64, moved bool, err error) {
+	var lastDecrease time.Time
+	previous := before
 	for {
 		short, err = m.MemoryImages.MemoryShortBy(ctx, need)
 		if err != nil || short <= 0 {
-			return short, short < before, err
+			return short, moved || short < before, err
 		}
-		if short < before {
+		now := time.Now()
+		if short < previous {
 			moved = true
+			lastDecrease = now
 		}
-		if !time.Now().Before(deadline) {
+		previous = short
+		if !now.Before(deadline) || (moved && now.Sub(lastDecrease) >= 2*memorySettleEvery) {
 			return short, moved, nil
 		}
 		select {
 		case <-ctx.Done():
 			return short, moved, ctx.Err()
-		case <-time.After(memorySettleEvery):
-		}
-		if moved {
-			next, err := m.MemoryImages.MemoryShortBy(ctx, need)
-			if err != nil || next <= 0 || next >= short {
-				if err == nil && next < short {
-					short = next
-				}
-				return short, true, err
-			}
-			// Still going down: the pool is still freeing. Ask again.
-			before = next
+		case <-time.After(min(memorySettleEvery, deadline.Sub(now))):
 		}
 	}
 }

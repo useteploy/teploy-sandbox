@@ -48,6 +48,9 @@ type Record struct {
 	WrittenAt time.Time `json:"writtenAt"`
 	// Snapshot is the ID of the snapshot the state refers to.
 	Snapshot string `json:"snapshot,omitempty"`
+	// MemorySnapshot is the ID of the off-host memory image paired with
+	// Snapshot, when any.
+	MemorySnapshot string `json:"memorySnapshot,omitempty"`
 	// Payload is the run as the daemon's registry holds it. Opaque here.
 	Payload json.RawMessage `json:"payload,omitempty"`
 	// Write tells one write of a generation from another: after a
@@ -252,7 +255,7 @@ func (s *Store) openRecordAs(id string, generation uint64, stored []byte, legacy
 		return &Record{
 			Version: public.Version, Tenant: public.Tenant, Run: public.Run, KID: public.KID,
 			Generation: public.Generation, State: public.State, Owner: public.Owner, WrittenAt: public.WrittenAt,
-			Snapshot: public.Snapshot, Write: public.Write,
+			Snapshot: public.Snapshot, MemorySnapshot: public.MemorySnapshot, Write: public.Write,
 			WrappedKey: opened.WrappedKey, opened: &opened, fmk: opened.FMKID, v2: true,
 		}, Key{}, nil
 	case envelopeVersion:
@@ -473,10 +476,14 @@ func (s *Store) AdvanceV2(ctx context.Context, record Record, hold *HoldKey, dae
 	if record.Snapshot != "" && (!validID(record.Snapshot) || IsBaseID(record.Snapshot)) {
 		return fmt.Errorf("%w: a record names the snapshot it refers to by a snapshot ID, and %s is not one", ErrCorrupt, quoted(record.Snapshot))
 	}
+	if record.MemorySnapshot != "" && (!validID(record.MemorySnapshot) || IsBaseID(record.MemorySnapshot)) {
+		return fmt.Errorf("%w: a record names a memory snapshot by a snapshot ID, and %s is not one", ErrCorrupt, quoted(record.MemorySnapshot))
+	}
 	if record.State == RecordDestroyed {
 		if hold != nil {
 			return errors.New("offhost: a destroyed record has no sealed section and is under no hold key: hold must be nil")
 		}
+		record.MemorySnapshot = ""
 	} else {
 		if hold == nil {
 			return errNoHoldKeyGiven
@@ -498,7 +505,7 @@ func (s *Store) AdvanceV2(ctx context.Context, record Record, hold *HoldKey, dae
 	}
 	var sealedBytes []byte
 	if hold != nil {
-		public.KID, public.Snapshot = hold.KID, record.Snapshot
+		public.KID, public.Snapshot, public.MemorySnapshot = hold.KID, record.Snapshot, record.MemorySnapshot
 		payload := record.Payload
 		if len(payload) == 0 && record.State == RecordForked {
 			payload = json.RawMessage("{}")

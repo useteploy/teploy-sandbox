@@ -53,6 +53,9 @@ var (
 	// may. Nothing is wrong with the request; another daemon, or a later
 	// attempt, can take it.
 	ErrAtCapacity = errors.New("at capacity")
+	// ErrTooManyRequests: a per-run rate limit was exceeded (e.g. explicit
+	// memory checkpoints requested faster than --vm-memory-checkpoint-min).
+	ErrTooManyRequests = errors.New("too many requests")
 )
 
 // Network tiers. The wire accepts "egress" as an alias for
@@ -220,6 +223,12 @@ type Run struct {
 	// sample started under one is dropped if it lands under the next,
 	// which a VM's reused name would not tell apart.
 	usageGen uint64
+	// instance identifies this Run object among all the manager
+	// registered. Another built for the same run is another VM, whatever
+	// its container is named and whatever its generation: a Run built
+	// from a record starts again at generation zero. Set when the Run is
+	// registered (registerRunLocked), never after.
+	instance uint64
 	// The run's access state (access.go): its epoch, its ports (copy on
 	// write), whether it moved here from remote storage since it last
 	// ran (its next resume raises the epoch), whether its access streams
@@ -246,11 +255,23 @@ type Run struct {
 	// stopped VM is kept paused in its --vm-stop-grace window (never
 	// persisted); pausedEvicted records an eviction that raced with stopIf.
 	// All guarded by Manager.mu, and replaced, never mutated.
-	memory        *MemoryImage
-	memoryNote    *memoryNote
-	resumedFrom   string
-	paused        bool
-	pausedEvicted bool
+	memory     *MemoryImage
+	memoryNote *memoryNote
+	// remoteMemory describes the off-host memory image paired with this run's
+	// current stop or explicit memory checkpoint (R1, no host-local key).
+	remoteMemory *RemoteMemoryMeta
+	// checkpointMemory is the most recent local memory image captured by an
+	// explicit running-run memory checkpoint; released on next checkpoint,
+	// stop, or destroy.
+	checkpointMemory       *MemoryImage
+	lastMemoryCheckpointAt time.Time
+	// lastMemoryCheckpointFailed: the last explicit memory checkpoint
+	// charged the rate limit and then failed, so the next is allowed
+	// after a tenth of the window and not the whole of it.
+	lastMemoryCheckpointFailed bool
+	resumedFrom                string
+	paused                     bool
+	pausedEvicted              bool
 	// forkView is how this run was made, when it is a fork's child made
 	// by a driver that keeps memory images (fork_memory.go). Guarded by
 	// Manager.mu, set before the run is registered and never mutated.
@@ -265,7 +286,6 @@ type Run struct {
 	lastCapturedPauseMs   int64
 	capturing             bool
 	captureDone           chan struct{}
-	checkpointUploading   bool
 	checkpointAdvancing   bool
 	checkpointAdvanceDone chan struct{}
 }
@@ -431,11 +451,23 @@ type Manager struct {
 	// MemorySettle bounds how long a stop that dropped a memory image
 	// for room waits for the pool to show it when the pool's reading
 	// has not moved (memory.go); zero is DefaultMemorySettle.
-	MemorySettle   time.Duration
-	pausedHookOnce sync.Once
+	MemorySettle time.Duration
+	// MemoryCheckpointMin is the minimum interval between explicit memory
+	// checkpoints (POST /v1/runs/{id}/checkpoint {memory: true}) per run
+	// (--vm-memory-checkpoint-min); zero uses DefaultMemoryCheckpointMin (10m).
+	MemoryCheckpointMin time.Duration
+	pausedHookOnce      sync.Once
 
 	mu   sync.Mutex
 	runs map[string]*Run
+	// instances is how many Run objects were registered: each took the
+	// next number as its instance (Run.instance). checkpointUploads counts,
+	// by run,
+	// the checkpoint uploads in flight: here and not on the Run, since a
+	// Run built from a record while an older VM's upload still runs knows
+	// nothing of that upload. Guarded by mu.
+	instances         uint64
+	checkpointUploads map[string]int
 
 	// snapshotNotes are caller snapshots' standing with remote storage:
 	// an upload owed and being retried, in flight, or a delete owed
@@ -513,10 +545,11 @@ type Manager struct {
 
 func NewManager(runtime Runtime, log *slog.Logger) *Manager {
 	m := &Manager{
-		runtime: runtime,
-		log:     log,
-		now:     time.Now,
-		runs:    make(map[string]*Run),
+		runtime:           runtime,
+		log:               log,
+		now:               time.Now,
+		runs:              make(map[string]*Run),
+		checkpointUploads: make(map[string]int),
 
 		tombstones:       make(map[string]uint64),
 		tombstoneTenants: make(map[string]string),
@@ -537,6 +570,38 @@ func NewManager(runtime Runtime, log *slog.Logger) *Manager {
 	}
 	m.execLog = newExecRegistry(func() time.Time { return m.now() })
 	return m
+}
+
+// registerRunLocked puts run in the registry under its ID as the next
+// instance of its run. Every Run that enters the registry does so through
+// here, and nothing else sets instance. Caller holds mu.
+func (m *Manager) registerRunLocked(run *Run) {
+	m.instances++
+	run.instance = m.instances
+	m.runs[run.ID] = run
+}
+
+// beginUploadLocked, endUploadLocked and uploadingLocked keep, by run, how
+// many checkpoint uploads are in flight. A second checkpoint and a key
+// push wait on that, whichever Run of the run is current: an upload
+// begun for a VM that has since stopped is still writing. Caller holds mu.
+func (m *Manager) beginUploadLocked(id string) {
+	if m.checkpointUploads == nil {
+		m.checkpointUploads = make(map[string]int)
+	}
+	m.checkpointUploads[id]++
+}
+
+func (m *Manager) endUploadLocked(id string) {
+	if m.checkpointUploads[id] <= 1 {
+		delete(m.checkpointUploads, id)
+		return
+	}
+	m.checkpointUploads[id]--
+}
+
+func (m *Manager) uploadingLocked(id string) bool {
+	return m.checkpointUploads[id] > 0
 }
 
 // SetClock overrides time for tests.
@@ -1119,7 +1184,7 @@ func (m *Manager) launch(ctx context.Context, b bootRequest, run *Run) (*Run, er
 		run.accessEpoch = m.accessFloor()
 	}
 	run.runningSince = m.now()
-	m.runs[b.id] = run
+	m.registerRunLocked(run)
 	view := m.viewLocked(run)
 	m.mu.Unlock()
 	return view, nil
@@ -1287,6 +1352,7 @@ func (m *Manager) destroyRunning(ctx context.Context, id string, current *Run) e
 	m.execLog.dropRun(id)
 	m.releaseWarm(current)
 	m.eraseHoldKey(id, current.remoteKID)
+	m.releaseMemory(current.checkpointMemory)
 	if len(current.images) > 0 || current.base != "" || len(current.checkpoints) > 0 {
 		// The container is gone, so the snapshots it was created from (and any
 		// local checkpoints) can go too; the registry stops listing them as owned.
@@ -1957,5 +2023,5 @@ func validEnvName(name string) bool {
 func (m *Manager) trackRollback(b bootRequest, res bootResult, containerID string, images []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.runs[b.id] = &Run{ID: b.id, Image: b.image, Network: b.network, ContainerID: containerID, Warm: res.warm, CacheDir: res.cacheDir, CachePath: res.cachePath, ExpiresAt: m.now(), State: StateRunning, OnExpire: OnExpireDestroy, limits: b.limits, images: images, pendingCleanup: true}
+	m.registerRunLocked(&Run{ID: b.id, Image: b.image, Network: b.network, ContainerID: containerID, Warm: res.warm, CacheDir: res.cacheDir, CachePath: res.cachePath, ExpiresAt: m.now(), State: StateRunning, OnExpire: OnExpireDestroy, limits: b.limits, images: images, pendingCleanup: true})
 }

@@ -342,6 +342,11 @@ func TestRekeyAdversarial12RotateAndRewrapRace(t *testing.T) {
 	if res.Status != RekeyConflicted {
 		t.Fatalf("expected RekeyConflicted when Rotate won swap, got %s", res.Status)
 	}
+	// The one more pass a conflict gets could not read the rotated manifest
+	// under this daemon's key; the conflict stands as the answer, and says so.
+	if !strings.Contains(res.Reason, "one more pass") {
+		t.Fatalf("a conflict whose second pass failed says %q", res.Reason)
+	}
 	// Manifest must still stand and be whole under fmk2 + oldHold.
 	if _, _, err := store2.Verify(bg, snapA); err != nil {
 		t.Fatalf("Verify after race: %v", err)

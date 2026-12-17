@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,12 +108,22 @@ func startOffHostDaemon(t *testing.T, name string, config vm.Config, objects *s3
 	d.service = offhost.NewService(d.store, driver.Transfer(), offhost.Config{Daemon: name, MaxChain: offhost.DefaultMaxChain}, log)
 	d.manager = run.NewManager(driver, log)
 	d.manager.SandboxUser = ""
+	if config.MemorySnapshots {
+		// What serve does for a driver that keeps memory images.
+		d.manager.MemoryImages = driver
+	}
 	d.manager.OffHost = d.service
 	if mutate != nil {
 		mutate(d.manager)
 	}
 	if _, err := d.manager.LoadState(context.Background(), t.TempDir()); err != nil {
 		t.Fatalf("%s: load state: %v", name, err)
+	}
+	if config.MemorySnapshots {
+		// And serves no run before its images match the registry.
+		if _, err := d.manager.ReconcileMemoryImages(context.Background()); err != nil {
+			t.Fatalf("%s: reconcile memory images: %v", name, err)
+		}
 	}
 	return d
 }
@@ -172,7 +183,12 @@ func offHostPoolA(t *testing.T, configB vm.Config) vm.Config {
 	t.Helper()
 	poolFile := envOr("SBX_OFFHOST_POOL_FILE", "/var/tmp/sbx-offhost-pool.img")
 	destroyPool := func() {
-		_ = exec.Command("zpool", "destroy", "-f", offHostPool).Run()
+		// Bounded: a VM left running in the pool holds it, and a destroy
+		// that waited for it would wait for the suite's whole timeout
+		// (seen once: 40 minutes behind a VM a test's host loss left).
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "zpool", "destroy", "-f", offHostPool).Run()
 		_ = os.Remove(poolFile)
 	}
 	destroyPool()
@@ -201,12 +217,54 @@ func offHostPoolA(t *testing.T, configB vm.Config) vm.Config {
 	return configA
 }
 
+// loseHost is the loss of a daemon's host: its daemon gone, and its VMs
+// with it. Closing a driver leaves its VMs running (a VM outlives the
+// request that made it, and its daemon), and a host that is lost takes
+// them along: without this one stayed in the first daemon's pool and
+// cgroups, and the suite's teardown waited for it.
+func loseHost(t *testing.T, d *offHostDaemon) {
+	t.Helper()
+	if err := d.driver.Close(context.Background()); err != nil {
+		t.Logf("%s close: %v", d.name, err)
+	}
+	owner := filepath.Dir(d.config.MachineRunDir("x"))
+	for _, pid := range hypervisorProcesses(t, owner) {
+		if n, err := strconv.Atoi(pid); err == nil {
+			_ = syscall.Kill(n, syscall.SIGKILL)
+		}
+	}
+	for until := time.Now().Add(30 * time.Second); len(hypervisorProcesses(t, owner)) > 0; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("hypervisor processes of %s outlive their lost host: %v", d.name, hypervisorProcesses(t, owner))
+		}
+	}
+}
+
 // thisTestsBase is the name the standing pool gives the base image it
 // receives from the first daemon's golden image: named by that image's
 // guid, which is new on every run.
 func thisTestsBase(t *testing.T, configB, configA vm.Config) string {
 	t.Helper()
 	return configB.Pool + "/teploy-base-" + zfsCommand(t, "zfs", "get", "-Hp", "-o", "value", "guid", configA.Golden)
+}
+
+// standingPoolCleared makes the standing pool what a fresh host's is,
+// for a test that takes its baseline of it afterwards. The sweep removes
+// what a registry names, and snapshot and base volumes named by
+// registries that no longer exist anywhere are destroyed by hand (the
+// driver's documented stance: those volumes are the caller's). A failed
+// earlier run leaves such orphans, and so does a test that receives a
+// base image and does not hand the pool back.
+func standingPoolCleared(t *testing.T, config vm.Config) {
+	t.Helper()
+	newVMManager(t, config, t.TempDir())
+	for _, kind := range []string{"teploy-snap-", "teploy-base-"} {
+		for _, name := range strings.Fields(zfsCommand(t, "zfs", "list", "-H", "-r", "-o", "name", config.Pool)) {
+			if idx := strings.Index(name, "/"+kind); idx >= 0 {
+				zfsCommand(t, "zfs", "destroy", "-R", name)
+			}
+		}
+	}
 }
 
 // standingPoolAsFound fails the test, once everything else of it has
@@ -281,22 +339,10 @@ func TestVMOffHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The second daemon is the suite's usual one: the standing pool.
+	// The second daemon is the suite's usual one: the standing pool,
+	// cleared, for the baseline.
 	configB := vmTestConfig(t)
-	// Clear what an aborted attempt left, then take the baseline.
-	newVMManager(t, configB, t.TempDir())
-	// The sweep removes what a registry names, and snapshot and base
-	// volumes are named by registries that no longer exist anywhere: a
-	// FAILED earlier run of this suite leaves orphans nothing collects
-	// (the driver's documented stance: those volumes are the caller's).
-	// A fresh host has none; make this one match.
-	for _, kind := range []string{"teploy-snap-", "teploy-base-"} {
-		for _, name := range strings.Fields(zfsCommand(t, "zfs", "list", "-H", "-r", "-o", "name", configB.Pool)) {
-			if idx := strings.Index(name, "/"+kind); idx >= 0 {
-				zfsCommand(t, "zfs", "destroy", "-R", name)
-			}
-		}
-	}
+	standingPoolCleared(t, configB)
 	baselineB := poolListing(t, configB.Pool)
 
 	configA := offHostPoolA(t, configB)
@@ -807,7 +853,7 @@ func TestVMKeyRotation(t *testing.T) {
 	// reaches every config otherwise): the pool tests are the pool
 	// coverage, and this suite's host is small.
 	configB.Warm = vm.WarmConfig{}
-	newVMManager(t, configB, t.TempDir())
+	standingPoolCleared(t, configB)
 	configA := offHostPoolA(t, configB)
 	standingPoolAsFound(t, configB.Pool, thisTestsBase(t, configB, configA))
 
@@ -953,7 +999,7 @@ func TestVMCallerSnapshots(t *testing.T) {
 	// reaches every config otherwise): the pool tests are the pool
 	// coverage, and this suite's host is small.
 	configB.Warm = vm.WarmConfig{}
-	newVMManager(t, configB, t.TempDir())
+	standingPoolCleared(t, configB)
 	configA := offHostPoolA(t, configB)
 	standingPoolAsFound(t, configB.Pool, thisTestsBase(t, configB, configA))
 

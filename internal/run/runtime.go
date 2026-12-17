@@ -153,12 +153,12 @@ const WorkDir = "/work"
 // nodes, audit writes. The default capability set otherwise stays, because
 // apt, npm and cargo all chown and setuid as root during installs and a
 // --cap-drop=ALL turns "tests: not run" into the common case.
+//
+// Root and non-root runs get the same set. A non-root run used to keep
+// AUDIT_WRITE (and skip no-new-privileges) so passwordless sudo inside the
+// sandbox worked quietly; the sandbox images no longer ship sudo, so the
+// run user has no path to root and neither exception is needed.
 var dropCapabilities = []string{"NET_RAW", "MKNOD", "AUDIT_WRITE"}
-
-// A non-root run keeps AUDIT_WRITE: sudo writes an audit record on every
-// call and, without the capability, prints "unable to send audit message"
-// to stderr each time — noise inside every test log that uses sudo.
-var dropCapabilitiesUser = []string{"NET_RAW", "MKNOD"}
 
 type DockerRuntime struct {
 	// Runtime is the OCI runtime handed to docker run (--runtime). Empty
@@ -264,22 +264,17 @@ func (d *DockerRuntime) createArgs(spec CreateSpec) []string {
 		"run", "-d",
 		"--name", spec.Name,
 	}
-	drop := dropCapabilities
 	if spec.IsRoot() {
 		// Explicit even for root: a snapshot committed from a non-root run
 		// carries that user in its image config, and a root restore must
 		// not inherit it.
-		args = append(args, "--user", "0:0", "--security-opt", "no-new-privileges")
+		args = append(args, "--user", "0:0")
 	} else {
-		// No no-new-privileges for a non-root run: the flag is exactly what
-		// stops sudo (a setuid binary) from elevating, and passwordless sudo
-		// is the point of the account. The ceiling is unchanged from a root
-		// run — the same bounding capability set, which a root process
-		// already holds in full — so what is given up is only the guarantee
-		// that the process cannot reach root, which sudo hands over anyway.
 		args = append(args, "--user", spec.User)
-		drop = dropCapabilitiesUser
 	}
+	// Every run, root or not: no setuid binary (sudo, su, a planted one) can
+	// raise a non-root run user to root, and root gains nothing by exec.
+	args = append(args, "--security-opt", "no-new-privileges")
 	args = append(args,
 		"--memory", fmt.Sprintf("%dm", spec.MemoryMB),
 		"--cpus", fmt.Sprintf("%g", spec.CPUs),
@@ -293,7 +288,7 @@ func (d *DockerRuntime) createArgs(spec CreateSpec) []string {
 	if d.Owner != "" {
 		args = append(args, "--label", "teploy.sandbox.owner="+d.Owner)
 	}
-	for _, c := range drop {
+	for _, c := range dropCapabilities {
 		args = append(args, "--cap-drop", c)
 	}
 	if d.Runtime != "" {

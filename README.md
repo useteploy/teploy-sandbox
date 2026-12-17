@@ -1942,15 +1942,12 @@ you already trust; `allowlist` is the default answer for agent runs.
 A run executes as the non-root sandbox account (`ship`, `--sandbox-user` /
 `SBX_SANDBOX_USER`; empty runs everything as root) unless the create body
 says `"user": "root"`. The Ship sandbox images define the account with uid
-1000 and passwordless sudo, which is what GitHub Actions runners and
-devcontainers do: suites whose permission tests root would ignore behave,
-and root stays one `sudo` away.
+1000 and no sudo, so suites whose permission tests root would ignore
+behave, and a run that needs root asks for it at create.
 
-- Root runs keep `no-new-privileges` and drop `NET_RAW`, `MKNOD`,
-  `AUDIT_WRITE`. Non-root runs drop `no-new-privileges` (it is what stops
-  sudo elevating) and keep `AUDIT_WRITE` (sudo warns on every call
-  without it). The bounding set is otherwise identical, so the ceiling is
-  the root run's.
+- Every run, root or not, gets `no-new-privileges` and drops `NET_RAW`,
+  `MKNOD` and `AUDIT_WRITE`. A non-root run user has no path to root: no
+  setuid binary (a `sudo` in a project's own image included) can raise it.
 - An image without the account (older builds, a project's own image) boots
   as root, as before; the create response and the log name the user the
   run actually got.

@@ -239,9 +239,9 @@ func TestRealWarmSnapshotRoundTripsWorkspace(t *testing.T) {
 	}
 }
 
-// The sandbox user (SBX_TEST_USER_IMAGE: an image defining `ship` with
-// passwordless sudo, e.g. any Ship sandbox image). A default run is not
-// root, can reach root through sudo, and owns its workspace on every path
+// The sandbox user (SBX_TEST_USER_IMAGE: an image defining `ship`, e.g. any
+// Ship sandbox image). A default run is not root, cannot reach root (no
+// new privileges, no capabilities, no AUDIT_WRITE), and owns its workspace on every path
 // that lands files as root: a warm template boot (host-side copy) and a
 // warm snapshot restore (docker cp). The root opt-in is root.
 func TestRealSandboxUser(t *testing.T) {
@@ -274,7 +274,13 @@ func TestRealSandboxUser(t *testing.T) {
 		t.Fatalf("default run user: %q", seed.User)
 	}
 	check(seed.ContainerID, "id -un", run.DefaultSandboxUser)
-	check(seed.ContainerID, "sudo -n id -u", "0")
+	// No escalation: no_new_privs is set, the run user holds no effective or
+	// bounding AUDIT_WRITE (cap 29), and a sudo that happens to exist in the
+	// image does not reach root.
+	check(seed.ContainerID, "grep '^NoNewPrivs:' /proc/self/status | tr -d ' \\t'", "NoNewPrivs:1")
+	check(seed.ContainerID, "grep '^CapEff:' /proc/self/status | tr -d ' \\t'", "CapEff:0000000000000000")
+	check(seed.ContainerID, "b=$(grep '^CapBnd:' /proc/self/status | awk '{print $2}'); [ $(( 0x$b >> 29 & 1 )) -eq 0 ] && echo no-audit-write", "no-audit-write")
+	check(seed.ContainerID, "if command -v sudo >/dev/null 2>&1; then sudo -n id -u 2>/dev/null || echo denied; else echo denied; fi", "denied")
 	check(seed.ContainerID, "mkdir -p /work/repo && printf 'module x\\n' > /work/repo/go.mod && stat -c %U /work /work/repo/go.mod | sort -u", run.DefaultSandboxUser)
 	if _, err := manager.CommitWarm(ctx, seed.ID, ""); err != nil {
 		t.Fatal(err)

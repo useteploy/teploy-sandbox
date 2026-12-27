@@ -5431,3 +5431,52 @@ no condemned copy.
   (`TestCheckpoint*`) plus a `vmintegration` test
   (`vm_checkpoint_integration_test.go`); **not run live** on bare metal
   or real S3 yet.
+
+## 2026-12-27 — A checkpoint's upload that outlasts its VM (fixed), and stale completions (open)
+
+Found in the review of off-host memory images (PR #30) and confirmed on
+main with failing tests. It affects a daemon with `--checkpoint-interval`
+and off-host storage, on the VM driver.
+
+- **What went wrong.** A periodic checkpoint uploads without holding its
+  run, and before it wrote its record it asked only whether the run was
+  still running in the container of that name. A VM keeps its name across
+  a stop and a resume. An upload still in flight when its run was stopped
+  and resumed then wrote its record, naming the checkpoint's older disk,
+  over the stop's: a takeover came back to older data, and the stop's
+  snapshot was left for collection.
+- **Why the container generation is not enough.** The run's generation
+  (`usageGen`), which every stop advances, starts at zero in a `Run` built
+  from a record. A run stopped here, resumed and stopped on another host
+  and resumed here again (or taken over in between) is back at the
+  generation the checkpoint had seen.
+- **The fix.** Every `Run` the manager registers takes the next instance
+  number (`registerRunLocked`), and every write of a checkpoint is behind
+  `sameVM`: that instance, that generation, running, in that container. A
+  usage sample holds the same two numbers. That an upload is in flight is
+  kept by the manager, by run, so a second checkpoint and a key push hold
+  off on a `Run` built from a record too.
+- **Tests.** `internal/vm/checkpoint_fence_test.go` (two and three daemons
+  on one in-memory bucket, for each way a VM is replaced),
+  `internal/run/checkpoint_fence_test.go` (each guard by itself) and
+  `TestAStaleSampleDoesNotLandOnARunBuiltFromARecord`. Each guard was
+  removed in turn and a test failed. The guards after the snapshot and
+  after the record's write stand behind a stop's and a destroy's wait for
+  them; their test changes the registry by hand.
+- **Not run live:** fakes only, no VM, no Docker, no real S3 service.
+
+Open, of the same family, and not changed here. PR #30 fixes the first two:
+
+- **P2 - A caller snapshot's upload can put a retired key back.** One that
+  ends after its run was stopped and resumed under a new hold key stores
+  the old wrapped key on the run (`keepSnapshotKeyLocked`), and the next
+  stop is not durable under the new key. Reproduced on main with fakes.
+- **P2 - A late exec or file write can release another VM's reservation.**
+  `finishExec` goes by run ID: a command of an earlier VM that ends once
+  the run is back here releases the slot of a command in the VM running
+  now, and a stop is then allowed with that command in flight. Reproduced
+  on main with fakes.
+- **Needs validation - two reconcile observations from source review.** A
+  reconcile can release an exclusive hold by run ID after forgetting its
+  own `Run`; a delayed remote read may apply an older generation to a
+  running `Run` after its checkpoint advanced the record.

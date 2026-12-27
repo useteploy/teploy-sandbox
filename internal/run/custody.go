@@ -848,7 +848,8 @@ func (m *Manager) rotateRunningRunKey(ctx context.Context, id string, current Ru
 		return nil, err
 	}
 	m.mu.Lock()
-	if live, ok := m.runs[id]; ok && (live.checkpointUploading || live.checkpointAdvancing) {
+	_, uploading := m.checkpointUploads[id]
+	if live, ok := m.runs[id]; ok && (uploading || live.checkpointAdvancing) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: a periodic checkpoint upload for run %s is in flight; retry shortly", ErrBusy, id)
 	}

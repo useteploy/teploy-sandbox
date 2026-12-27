@@ -160,7 +160,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, due func(*Run) bool, pu
 		return nil, err
 	}
 	// The last look at the container's counters before they go with it.
-	m.sampleRun(context.WithoutCancel(ctx), id, current.ContainerID, current.usageGen, false, usageStopTimeout)
+	m.sampleRun(context.WithoutCancel(ctx), id, current.ContainerID, current.instance, current.usageGen, false, usageStopTimeout)
 	// Detached from the request: a caller that gives up once the capture
 	// exists must not abort the removal half way. A cancelled removal is
 	// reported as failed although the runtime may still carry it out, and

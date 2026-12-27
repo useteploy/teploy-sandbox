@@ -271,7 +271,6 @@ type Run struct {
 	lastCapturedPauseMs   int64
 	capturing             bool
 	captureDone           chan struct{}
-	checkpointUploading   bool
 	checkpointAdvancing   bool
 	checkpointAdvanceDone chan struct{}
 }
@@ -445,6 +444,11 @@ type Manager struct {
 	// instances is how many Run objects were registered: each took the
 	// next number as its instance (Run.instance). Guarded by mu.
 	instances uint64
+	// checkpointUploads holds the runs with a checkpoint upload in
+	// flight: here and not on the Run, since a Run built from a record
+	// while an older VM's upload still runs knows nothing of that upload.
+	// Guarded by mu.
+	checkpointUploads map[string]struct{}
 
 	// snapshotNotes are caller snapshots' standing with remote storage:
 	// an upload owed and being retried, in flight, or a delete owed
@@ -526,6 +530,8 @@ func NewManager(runtime Runtime, log *slog.Logger) *Manager {
 		log:     log,
 		now:     time.Now,
 		runs:    make(map[string]*Run),
+
+		checkpointUploads: make(map[string]struct{}),
 
 		tombstones:       make(map[string]uint64),
 		tombstoneTenants: make(map[string]string),
